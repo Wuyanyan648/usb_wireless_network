@@ -424,6 +424,8 @@ TPROXY 只匹配配置中的下游接口与网段，LAN 互访和上游光猫网
 
 开启代理时会先检查 Clash 内核：已运行就直接复用；未运行则通过 Clash Verge 的 root 服务自动拉起（`clash_service_api`），所以开机后不需要手动打开 Clash。服务不可用时会尝试直接启动 `verge-mihomo`。
 
+Clash Verge 2.5.x 起不再监听 TCP `9097`，改为 `external-controller-unix`（`verge-mihomo.sock`）；root 服务也从 TCP `33211` 改到 `/run/clash-verge-service/service.sock`。usbnicd 会从运行中的内核 `-f` 配置里自动读取 `external-controller-unix` 并优先使用 Unix socket，旧版 TCP `9097` 仍然兼容；两者都无需改 `host.yaml`。新服务接口与旧协议不兼容时会退回直接启动 `verge-mihomo`（usbnicd 以 root 运行）。
+
 #### 统一代理开关（不区分下游设备）
 
 不再提供按设备的代理开关：总开关打开时，所有下游设备一起经代理转发；关闭时立即撤表、清空 provider，全部回到直连。
@@ -442,7 +444,7 @@ TPROXY 只匹配配置中的下游接口与网段，LAN 互访和上游光猫网
 
 TPROXY 的 `fwmark 1` 规则显式使用 `pref 100`，排在 mihomo TUN 的 `9000/9001/9002` 之前，防止标记包被 TUN 的 table 2022 先一步抢走。
 
-装表期间 `allow-lan=true` 且 `bind-address=0.0.0.0`，7896/7897/9097 会对下游可见（TPROXY 需要）。关代理或撤表时会恢复 `bind-address` 原值并把 `allow-lan` 关掉；上游光猫网段与 LAN 互访始终直连。
+装表期间 `allow-lan=true` 且 `bind-address=0.0.0.0`，7896/7897（旧版启用 external-controller 时还有 9097）会对下游可见（TPROXY 需要）。关代理或撤表时会恢复 `bind-address` 原值并把 `allow-lan` 关掉；上游光猫网段与 LAN 互访始终直连。
 
 **隔离验证**：在 `unshare -Urn` 的 netns 里用 veth + 透明套接字验证了「选中 → 投递 → 建连 → 回程」四层（`src_valid_mark=0` 时客户端收到回程数据；置 1 时命中计数照涨但连接超时，复现线上症状）。真机验证仍建议在你在场时进行：装表后 25 秒观察窗口内若下游有流量但 mihomo 没有下游连接，会自动撤表回滚。
 
@@ -520,7 +522,10 @@ sudo systemctl restart usbnicd
 ```yaml
 bind: 127.0.0.1
 port: 8787
+# 旧版 Clash Verge（TCP）；新版自动改用 verge-mihomo.sock
 clash_api: http://127.0.0.1:9097
+# 可选：显式指定 mihomo 控制口 socket，留空自动发现
+# clash_controller_socket: /run/clash-verge-service/users/1000/verge-mihomo.sock
 clash_service_api: http://127.0.0.1:33211
 
 uplink_connection: usbnic-uplink

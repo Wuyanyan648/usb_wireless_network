@@ -5,14 +5,13 @@ import json
 import re
 import subprocess
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from ..config import Config
 from ..exec import run_json, run_text
 from ..util import normalize_mac
+from .clash import request as clash_request
 
 DHCP_GLOBS = (
     "/var/lib/NetworkManager/dnsmasq-*.leases",
@@ -191,18 +190,17 @@ def _clean_ip(value: Any) -> str:
 
 
 def get_clash(config: Config) -> dict[str, Any]:
-    url = f"{config.clash_api}/connections"
-    headers = {"Accept": "application/json"}
-    if config.clash_secret:
-        headers["Authorization"] = f"Bearer {config.clash_secret}"
-    request = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=config.http_timeout) as response:
-            payload = json.loads(response.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+    result = clash_request(
+        config,
+        "/connections",
+        headers={"Accept": "application/json"},
+        timeout=config.http_timeout,
+    )
+    payload = result.get("data")
+    if not result["ok"] or not isinstance(payload, dict):
         return {
             "ok": False,
-            "error": str(exc),
+            "error": str(result.get("error") or "Clash API 不可用"),
             "connections": [],
             "download_total": 0,
             "upload_total": 0,

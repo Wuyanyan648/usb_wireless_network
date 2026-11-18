@@ -3,15 +3,13 @@ from __future__ import annotations
 import ipaddress
 import json
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from ..config import Config
 from ..exec import run
 from ..util import read_text
-from .clash import ensure_clash
+from .clash import ensure_clash, request as clash_request
 from . import device_policy, rule_provider
 from .. import state
 
@@ -62,40 +60,20 @@ def proxy_mark(config: Config) -> str:
 
 
 def clash_patch(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
-    body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if config.clash_secret:
-        headers["Authorization"] = f"Bearer {config.clash_secret}"
-    request = urllib.request.Request(
-        f"{config.clash_api}/configs",
-        data=body,
-        headers=headers,
-        method="PATCH",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=config.http_timeout) as response:
-            return {
-                "ok": 200 <= response.status < 300,
-                "status": response.status,
-                "error": "",
-            }
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "status": exc.code, "error": f"HTTP {exc.code}"}
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return {"ok": False, "status": 0, "error": str(exc)}
+    """修改 mihomo 运行配置；新旧 Clash Verge 的控制口由 clash.request 适配。"""
+    result = clash_request(config, "/configs", method="PATCH", payload=payload)
+    return {
+        "ok": bool(result["ok"]),
+        "status": int(result["status"]),
+        "error": str(result["error"]),
+    }
 
 
 def clash_get(config: Config, path: str) -> dict[str, Any]:
     """只读取 mihomo 控制口，失败时返回空 dict，不抛异常。"""
-    headers: dict[str, str] = {}
-    if config.clash_secret:
-        headers["Authorization"] = f"Bearer {config.clash_secret}"
-    request = urllib.request.Request(f"{config.clash_api}{path}", headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=config.http_timeout) as response:
-            return json.loads(response.read().decode("utf-8", "replace") or "{}")
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return {}
+    result = clash_request(config, path)
+    data = result.get("data")
+    return data if result["ok"] and isinstance(data, dict) else {}
 
 
 def set_tun(

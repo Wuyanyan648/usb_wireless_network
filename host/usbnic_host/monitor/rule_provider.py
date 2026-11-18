@@ -13,13 +13,11 @@ DNS 端口）。provider 内容清空时规则自然失效，不影响主机自�
 from __future__ import annotations
 
 import ipaddress
-import json
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from ..config import Config
+from .clash import request as clash_request
 
 PROVIDER_NAME = "usbnic-proxy"
 PROVIDER_FILE = "usbnic-proxy.yaml"
@@ -55,39 +53,27 @@ def render(ips: list[str]) -> str:
     return f"payload:\n{body}\n"
 
 
-def _headers(config: Config) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    if config.clash_secret:
-        headers["Authorization"] = f"Bearer {config.clash_secret}"
-    return headers
-
-
 def reload(config: Config) -> dict[str, Any]:
     """让 mihomo 重新读取 provider 文件；PUT 不行时退回 GET（旧版本 API）。"""
-    url = f"{config.clash_api}/providers/rules/{PROVIDER_NAME}"
+    path = f"/providers/rules/{PROVIDER_NAME}"
     errors: list[str] = []
     for method in ("PUT", "GET"):
-        data = b"{}" if method == "PUT" else None
-        request = urllib.request.Request(
-            url, data=data, headers=_headers(config), method=method
+        result = clash_request(
+            config,
+            path,
+            method=method,
+            payload={} if method == "PUT" else None,
+            timeout=config.http_timeout,
         )
-        try:
-            with urllib.request.urlopen(request, timeout=config.http_timeout) as response:
-                raw = response.read().decode("utf-8", "replace")
-                try:
-                    body = json.loads(raw or "{}")
-                except json.JSONDecodeError:
-                    body = {}
-                count = body.get("ruleCount", body.get("rule_count"))
-                return {
-                    "ok": 200 <= response.status < 300,
-                    "detail": "",
-                    "rules": int(count or 0),
-                }
-        except urllib.error.HTTPError as exc:
-            errors.append(f"{method} HTTP {exc.code}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            errors.append(f"{method} {exc}")
+        if result["ok"]:
+            body = result["data"] if isinstance(result["data"], dict) else {}
+            count = body.get("ruleCount", body.get("rule_count"))
+            return {
+                "ok": True,
+                "detail": "",
+                "rules": int(count or 0),
+            }
+        errors.append(f"{method} {result['error'] or result['status']}")
     return {"ok": False, "detail": "；".join(errors), "rules": 0}
 
 

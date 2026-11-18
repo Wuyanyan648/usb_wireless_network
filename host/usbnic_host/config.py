@@ -18,7 +18,9 @@ class Config:
     history_minutes: int = 60
     data_dir: Path = Path("data")
     clash_api: str = "http://127.0.0.1:9097"
-    # Clash Verge 的 root 服务，用于代理开启时自动拉起内核
+    # 新版 Clash Verge 把控制口放在 Unix socket；留空则自动发现
+    clash_controller_socket: str = ""
+    # Clash Verge 的 root 服务（旧版 TCP API），用于代理开启时自动拉起内核
     clash_service_api: str = "http://127.0.0.1:33211"
     clash_secret: str = ""
     oui_file: str = "/usr/share/ieee-data/oui.txt"
@@ -129,6 +131,9 @@ class Config:
             history_minutes=int(raw.get("history_minutes", 60)),
             data_dir=data_dir,
             clash_api=str(raw.get("clash_api", "http://127.0.0.1:9097")).rstrip("/"),
+            clash_controller_socket=str(
+                raw.get("clash_controller_socket", "") or ""
+            ),
             clash_service_api=str(
                 raw.get("clash_service_api", "http://127.0.0.1:33211")
             ).rstrip("/"),
@@ -257,6 +262,7 @@ class Config:
             "history_minutes": self.history_minutes,
             "data_dir": str(self.data_dir),
             "clash_api": self.clash_api,
+            "clash_controller_socket": self.clash_controller_socket,
             "clash_service_api": self.clash_service_api,
             "uplink_candidates": list(self.uplink_candidates),
             "exclude_interfaces": list(self.exclude_interfaces),

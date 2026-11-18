@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..config import Config
-from .clash import _clash_headers, _request
+from .clash import request as clash_request
 
 # 策略组类型：Selector 需要手动选择，其余类型由 Clash 自动决策
 GROUP_TYPES = {
@@ -161,11 +161,7 @@ def build_groups(proxies: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _load(config: Config) -> tuple[dict[str, Any], str]:
-    result = _request(
-        f"{config.clash_api}/proxies",
-        headers=_clash_headers(config),
-        timeout=config.http_timeout,
-    )
+    result = clash_request(config, "/proxies", timeout=config.http_timeout)
     if not result["ok"]:
         return {}, result["error"] or "Clash API 不可用"
     data = result["data"]
@@ -176,11 +172,7 @@ def _load(config: Config) -> tuple[dict[str, Any], str]:
 
 
 def _clash_mode(config: Config) -> str:
-    result = _request(
-        f"{config.clash_api}/configs",
-        headers=_clash_headers(config),
-        timeout=1.5,
-    )
+    result = clash_request(config, "/configs", timeout=1.5)
     if not result["ok"] or not isinstance(result["data"], dict):
         return ""
     return str(result["data"].get("mode") or "")
@@ -228,11 +220,11 @@ def select_proxy(config: Config, group: str, name: str) -> dict[str, Any]:
             "group": group,
             "name": name,
         }
-    result = _request(
-        f"{config.clash_api}/proxies/{_q(group)}",
+    result = clash_request(
+        config,
+        f"/proxies/{_q(group)}",
         method="PUT",
         payload={"name": name},
-        headers=_clash_headers(config),
         timeout=config.http_timeout,
     )
     ok = bool(result["ok"])
@@ -254,10 +246,10 @@ def restore_auto(config: Config, group: str) -> dict[str, Any]:
         return {"ok": False, "error": f"代理组不存在: {group}", "group": group}
     if str(item.get("type") or "") not in AUTO_TYPES:
         return {"ok": False, "error": f"{group} 不是自动组", "group": group}
-    result = _request(
-        f"{config.clash_api}/proxies/{_q(group)}",
+    result = clash_request(
+        config,
+        f"/proxies/{_q(group)}",
         method="DELETE",
-        headers=_clash_headers(config),
         timeout=config.http_timeout,
     )
     ok = bool(result["ok"])
@@ -282,10 +274,10 @@ def test_delay(
     else:
         path = f"/proxies/{_q(target)}/delay"
     url = (
-        f"{config.clash_api}{path}?url={quote(DELAY_TEST_URL, safe='')}"
+        f"{path}?url={quote(DELAY_TEST_URL, safe='')}"
         f"&timeout={int(timeout_ms)}"
     )
-    result = _request(url, headers=_clash_headers(config), timeout=20.0)
+    result = clash_request(config, url, timeout=20.0)
     # 部分节点超时时 Clash 会返回 408，但其余节点的结果已经写入 history
     error = ""
     if not result["ok"] and result["status"] != 408:
