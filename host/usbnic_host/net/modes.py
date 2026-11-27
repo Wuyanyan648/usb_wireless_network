@@ -113,6 +113,29 @@ def _up(name: str) -> dict[str, Any]:
     return _step(name, False, (err or out).strip())
 
 
+def _cleanup_stale_dnsmasq(iface: str) -> None:
+    """清掉 NM shared 模式残留的 dnsmasq（连接已 down 但进程没被杀）。
+
+    NetworkManager 偶尔在 shared 连接断开后漏杀它的 dnsmasq，残留进程一直占着
+    10.10.10.1:53，下次激活时报 "IP configuration could not be reserved"。
+    只匹配命令行里带本接口 pid 文件的 NM dnsmasq，不动系统其他 dnsmasq。
+    """
+    if not iface:
+        return
+    rc, out, _err = run(["pgrep", "-f", f"nm-dnsmasq-{iface}.pid"], timeout=3.0)
+    if rc != 0:
+        return
+    for line in out.splitlines():
+        pid = line.strip()
+        if not pid.isdigit():
+            continue
+        # pgrep -f 会误匹配命令行里含该字符串的其他进程（如调用它的 shell），
+        # 只杀真正的 dnsmasq
+        comm = read_text(Path("/proc") / pid / "comm").strip()
+        if comm == "dnsmasq":
+            run(["kill", pid], timeout=3.0)
+
+
 def _carrier(iface: str) -> bool:
     if not iface:
         return False
@@ -186,6 +209,8 @@ def apply_mode(
         steps.append(_down(config.router_5g_connection))
         steps.append(_down(config.router_lan_connection))
         steps.append(_down(config.gateway_connection))
+        steps.append(_down(config.hotspot_connection))
+        _cleanup_stale_dnsmasq(config.hotspot_iface)
         steps.append(_up(config.hotspot_connection))
     elif mode == "router":
         steps.append(_autoconnect(config.gateway_connection, False))
@@ -227,6 +252,10 @@ def apply_mode(
         steps.append(_down(config.router_5g_connection))
         steps.append(_down(config.router_lan_connection))
         steps.append(_down(config.hotspot_connection))
+        # 先 down 再清残留 dnsmasq：shared 连接漏杀的 dnsmasq 会占着 10.10.10.1:53，
+        # 不清理直接 up 必然 "IP configuration could not be reserved"
+        steps.append(_down(config.gateway_connection))
+        _cleanup_stale_dnsmasq(config.gateway_iface)
         steps.append(_enable_forward(config))
         steps.append(_up(config.gateway_connection))
 

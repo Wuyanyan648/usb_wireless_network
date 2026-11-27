@@ -212,6 +212,7 @@ def test_gateway_failure_falls_back_and_rolls_back_autoconnect(monkeypatch) -> N
     monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
     monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
     monkeypatch.setattr(modes, "proxy_mark", lambda cfg: "")
+    monkeypatch.setattr(modes, "_cleanup_stale_dnsmasq", lambda iface: None)
 
     def fake_set_proxy(cfg, enable, mode):
         # gateway 的代理没起来（TPROXY 端口未监听）；回退到 client 时关闭代理成功
