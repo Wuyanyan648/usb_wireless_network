@@ -179,3 +179,55 @@ def test_normalize_clash_start_body() -> None:
     assert normalize_body({}) == {}
     assert normalize_body({"bin_path": "/usr/bin/verge-mihomo"}) == {}
     assert normalize_body(None) == {}
+
+
+def test_gateway_failure_falls_back_and_rolls_back_autoconnect(monkeypatch) -> None:
+    """gateway 切换中 set_proxy 失败时，必须回退到切换前的模式并回滚 autoconnect。
+
+    否则本机 TUN 半开导致断网卡死，且 autoconnect=yes 残留会让 NM 重启后
+    自动再次切入失败的 gateway，反复断网。
+    """
+    from usbnic_host.net import modes
+
+    config = Config()
+    autoconnect_calls: list[tuple[str, bool]] = []
+
+    def step(name: str, ok: bool = True, detail: str = "") -> dict:
+        return {"name": name, "ok": ok, "detail": detail}
+
+    # 切换前是 client（只有 uplink 激活）
+    monkeypatch.setattr(modes, "_active_connections", lambda: {"usbnic-uplink"})
+    monkeypatch.setattr(
+        modes,
+        "_autoconnect",
+        lambda name, en: autoconnect_calls.append((name, en))
+        or step(f"{name}-autoconnect"),
+    )
+    monkeypatch.setattr(modes, "_down", lambda name: step(name))
+    monkeypatch.setattr(modes, "_up", lambda name: step(name))
+    monkeypatch.setattr(modes, "_enable_forward", lambda cfg: step("ip_forward"))
+    monkeypatch.setattr(
+        modes, "_ensure_uplink", lambda cfg: step(cfg.uplink_connection)
+    )
+    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
+    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
+    monkeypatch.setattr(modes, "proxy_mark", lambda cfg: "")
+
+    def fake_set_proxy(cfg, enable, mode):
+        # gateway 的代理没起来（TPROXY 端口未监听）；回退到 client 时关闭代理成功
+        if mode == "gateway":
+            return {"ok": False, "error": "Clash TPROXY 端口未监听"}
+        return {"ok": True, "error": ""}
+
+    monkeypatch.setattr(modes, "set_proxy", fake_set_proxy)
+
+    result = modes.apply_mode(config, "gateway")
+
+    assert result["ok"] is False
+    assert result["fallback"] == "client"
+    # 切换尝试时设过 autoconnect=True，失败后必须回滚为 False
+    assert (config.gateway_connection, True) in autoconnect_calls
+    assert (config.gateway_connection, False) in autoconnect_calls
+    # 回退到 client 会确保上行，恢复默认上网
+    assert any(s["name"] == config.uplink_connection for s in result["steps"])
+    assert "已回退到 client" in result["error"]

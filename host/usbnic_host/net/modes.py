@@ -170,6 +170,8 @@ def apply_mode(
 
     steps: list[dict[str, Any]] = []
     degraded: list[str] = []
+    # 切换前的模式：gateway/hotspot/router 失败时回退到这里，避免断网卡死
+    previous = _mode_from_active(config, _active_connections())
     if mode == "client":
         steps.append(_autoconnect(config.gateway_connection, False))
         steps.append(_autoconnect(config.hotspot_connection, False))
@@ -186,7 +188,6 @@ def apply_mode(
         steps.append(_down(config.gateway_connection))
         steps.append(_up(config.hotspot_connection))
     elif mode == "router":
-        previous = _mode_from_active(config, _active_connections())
         steps.append(_autoconnect(config.gateway_connection, False))
         steps.append(_autoconnect(config.hotspot_connection, False))
         steps.append(_autoconnect(config.router_lan_connection, False))
@@ -258,6 +259,33 @@ def apply_mode(
     ok = all(
         step["ok"] or step["name"] in degradable for step in steps
     )
+    # 网关/热点失败时自动回退到切换前的模式：这些模式会开 TUN/TPROXY 接管本机
+    # 流量，一旦代理没起来就把网络卡死在半残断网状态。回退到 client 会 down 掉
+    # gateway/hotspot 并 _ensure_uplink，直接恢复默认上网。
+    if not ok and mode in ("gateway", "hotspot") and not _fallback and previous != mode:
+        failed = next(
+            (step for step in steps if not step["ok"]), {"name": mode, "detail": ""}
+        )
+        # 回滚 autoconnect：否则 NM 重启后会自动再次切入这个失败的模式，反复断网
+        failed_conn = (
+            config.gateway_connection if mode == "gateway" else config.hotspot_connection
+        )
+        rollback = [_autoconnect(failed_conn, False)]
+        fallback_proxy = bool(proxy_mark(config))
+        fallback = apply_mode(config, previous, proxy=fallback_proxy, _fallback=True)
+        invalidate_nm_cache()
+        return {
+            "ok": False,
+            "mode": mode,
+            "error": (
+                f"{MODES[mode]['label']}在「{failed['name']}」失败：{failed['detail']}；"
+                f"已回退到 {previous}"
+            ),
+            "steps": steps + rollback + fallback.get("steps", []),
+            "fallback": previous,
+            "degraded": degraded,
+            "proxy": proxy_result,
+        }
     return {
         "ok": ok,
         "mode": mode,
