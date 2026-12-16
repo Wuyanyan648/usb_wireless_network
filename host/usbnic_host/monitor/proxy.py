@@ -9,7 +9,13 @@ from typing import Any
 from ..config import Config
 from ..exec import run
 from ..util import read_text
-from .clash import core_can_tproxy, ensure_clash, request as clash_request
+from .clash import (
+    core_can_tproxy,
+    ensure_clash,
+    ensure_core_capabilities,
+    restart_core,
+    request as clash_request,
+)
 from . import device_policy, rule_provider
 from .. import state
 
@@ -150,6 +156,63 @@ def set_host_proxy(config: Config, enabled: bool) -> dict[str, Any]:
     return result
 
 
+def _ensure_core_privileges(config: Config) -> dict[str, Any]:
+    """确保内核具备 TUN/TPROXY 能力：缺失时自动 setcap，并按需重启内核。
+
+    usbnicd 以 root 运行，这一步由它代劳，用户不需要手动执行 sudo setcap；
+    Clash Verge 升级替换内核二进制、能力位丢失后也会在这里自动补回。
+    """
+    if core_can_tproxy() is True:
+        return {"ok": True, "error": "", "steps": []}
+    steps: list[dict[str, Any]] = []
+    fixed = ensure_core_capabilities()
+    missing = "/".join(fixed.get("missing") or [])
+    steps.append(
+        {
+            "name": "core-setcap",
+            "ok": bool(fixed.get("ok")),
+            "detail": (
+                f"已自动授予 {missing}（{fixed.get('path') or ''}）"
+                if fixed.get("changed")
+                else ("" if fixed.get("ok") else str(fixed.get("error") or ""))
+            ),
+        }
+    )
+    if not fixed.get("ok"):
+        return {
+            "ok": False,
+            "error": f"自动授予内核能力失败：{fixed.get('error') or '未知错误'}",
+            "steps": steps,
+        }
+    # 文件能力已就绪，但若仍有内核在跑且权限不足（升级前启动的旧进程），
+    # 必须重启它才能让新能力生效
+    if core_can_tproxy() is False:
+        restarted = restart_core(config)
+        steps.append(
+            {
+                "name": "core-restart",
+                "ok": bool(restarted.get("ok")),
+                "detail": str(restarted.get("detail") or restarted.get("error") or ""),
+            }
+        )
+        if not restarted.get("ok"):
+            return {
+                "ok": False,
+                "error": f"内核已授权但重启失败：{restarted.get('error') or '未知错误'}",
+                "steps": steps,
+            }
+    if core_can_tproxy() is False:
+        return {
+            "ok": False,
+            "error": (
+                "Clash 内核权限不足（cap_net_admin / cap_net_bind_service），"
+                "自动授权未生效；请确认内核由 usbnicd 或本机 Clash Verge 托管后重试"
+            ),
+            "steps": steps,
+        }
+    return {"ok": True, "error": "", "steps": steps}
+
+
 def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
     """按当前模式选择透明代理方式。
 
@@ -178,21 +241,15 @@ def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
             "error": str(ensured.get("error") or "Clash 启动失败"),
             "steps": ensured.get("steps", []),
         }
-    # TUN 与 TPROXY 需要 CAP_NET_ADMIN，UDP 回包还需要 CAP_NET_BIND_SERVICE；
+    # TUN/TPROXY 需要 cap_net_admin，UDP 回包还需要 cap_net_bind_service。
     # 缺能力时监听口照样能起、装表也成功，但透明查表会拒绝套接字或 UDP 回包
-    # 被内核拒绝（TCP 正常、QUIC 静默丢包）。提前失败并给出可操作提示。
-    if core_can_tproxy() is False:
-        error = (
-            "Clash 内核权限不足（当前以普通用户运行）：需要 "
-            "cap_net_admin（TUN/透明套接字）与 cap_net_bind_service（UDP 回包）。"
-            "请授权后重启内核："
-            "sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep "
-            "$(command -v verge-mihomo)，或在 Clash Verge 中启用服务模式"
-        )
+    # 被内核拒绝（TCP 正常、QUIC 静默丢包）。这里自动补能力并按需重启内核。
+    privileges = _ensure_core_privileges(config)
+    if not privileges["ok"]:
         return {
             "ok": False,
-            "error": error,
-            "steps": [{"name": "capability", "ok": False, "detail": error}],
+            "error": privileges["error"],
+            "steps": privileges["steps"],
         }
     if mode == "hotspot":
         result = enable_tproxy(config, mode="hotspot")

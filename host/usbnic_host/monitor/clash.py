@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import glob
 import json
+import os
+import pwd
 import shutil
 import socket
 import stat
@@ -492,6 +494,135 @@ def core_can_tproxy() -> bool | None:
     if caps is None:
         return None
     return has_net_admin(caps) and has_net_bind_service(caps)
+
+
+# 一次性写进内核二进制的文件能力：TUN/透明套接字 + UDP 回包绑特权端口
+CORE_FILE_CAPS = ("cap_net_admin", "cap_net_raw", "cap_net_bind_service")
+
+
+def _tool(name: str, fallback: str) -> str:
+    return shutil.which(name) or fallback
+
+
+def core_binary_path() -> Path | None:
+    """正在运行内核的真实可执行文件；没有进程时退回 PATH 里的 verge-mihomo。"""
+    for pid in _core_pids():
+        try:
+            return Path(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            continue
+    found = shutil.which("verge-mihomo")
+    return Path(found) if found else None
+
+
+def _file_caps(path: Path) -> set[str]:
+    """读取文件能力位；无能力或工具不可用时返回空集合。"""
+    rc, out, _err = run([_tool("getcap", "/usr/sbin/getcap"), str(path)], timeout=3.0)
+    if rc != 0 or not out.strip():
+        return set()
+    token = out.split()[-1]
+    names, _, _flags = token.partition("=")
+    return {item.strip() for item in names.split(",") if item.strip()}
+
+
+def ensure_core_capabilities() -> dict[str, Any]:
+    """给内核补上 TUN/TPROXY 所需能力（幂等，需要 root）。
+
+    usbnicd 本身以 root 运行，由它代劳后用户不需要再手动 setcap；
+    Clash Verge 升级替换内核二进制后，能力位会丢失，下次调用会自动补回。
+    """
+    path = core_binary_path()
+    if path is None:
+        return {"ok": False, "changed": False, "error": "未找到 Clash 内核可执行文件"}
+    missing = [cap for cap in CORE_FILE_CAPS if cap not in _file_caps(path)]
+    if not missing:
+        return {"ok": True, "changed": False, "path": str(path), "missing": []}
+    rc, out, err = run(
+        [_tool("setcap", "/usr/sbin/setcap"), f"{','.join(CORE_FILE_CAPS)}+ep", str(path)],
+        timeout=10.0,
+    )
+    return {
+        "ok": rc == 0,
+        "changed": rc == 0,
+        "path": str(path),
+        "missing": missing,
+        "error": "" if rc == 0 else (err or out).strip(),
+    }
+
+
+def _core_process(pid: int) -> tuple[list[str], int] | None:
+    """读内核的命令行与原属主 uid；读取失败返回 None。"""
+    try:
+        argv = [
+            item.decode("utf-8", "replace")
+            for item in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if item
+        ]
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not argv:
+        return None
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            try:
+                return argv, int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def restart_core(config: Config) -> dict[str, Any]:
+    """按原属主与原参数重启内核，让新补的能力生效。
+
+    只在内核已在运行且能力刚补齐时调用；以原用户身份重启（usbnicd 是 root），
+    避免内核变成 root 进程后与 Clash Verge 的属主/权限预期不一致。
+    """
+    pids = _core_pids()
+    if not pids:
+        return {"ok": True, "restarted": False, "detail": "内核未运行，无需重启"}
+    pid = pids[0]
+    info = _core_process(pid)
+    if info is None:
+        return {"ok": False, "restarted": False, "error": "读取内核进程信息失败"}
+    argv, uid = info
+    run(["kill", str(pid)], timeout=5.0)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if not Path(f"/proc/{pid}").exists():
+            break
+        time.sleep(0.2)
+    else:
+        run(["kill", "-9", str(pid)], timeout=5.0)
+        time.sleep(0.5)
+
+    cmd = argv
+    if uid != 0:
+        try:
+            cmd = ["runuser", "-u", pwd.getpwuid(uid).pw_name, "--"] + argv
+        except KeyError:
+            return {"ok": False, "restarted": True, "error": f"无法解析内核属主 uid={uid}"}
+    log_path = Path(config.data_dir) / "core-restart.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "ab")
+    except OSError:
+        log = subprocess.DEVNULL  # type: ignore[assignment]
+    try:
+        subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
+    except OSError as exc:
+        return {"ok": False, "restarted": True, "error": str(exc)}
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        reset_endpoint_cache()
+        if clash_running(config):
+            return {"ok": True, "restarted": True, "detail": f"内核已按 uid={uid} 重启"}
+        time.sleep(0.5)
+    return {"ok": False, "restarted": True, "error": "内核重启后控制口未就绪"}
 
 
 def _service_available(config: Config) -> bool:

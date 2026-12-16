@@ -335,15 +335,51 @@ def test_has_net_admin_bit() -> None:
     assert has_net_bind_service(0x3000) is False
 
 
-def test_set_proxy_fails_fast_without_cap_net_admin(monkeypatch) -> None:
-    """内核缺能力时直接给出可操作提示，不再装表后回滚。"""
+def test_set_proxy_auto_grants_caps_and_restarts(monkeypatch) -> None:
+    """缺能力时由 usbnicd 自动 setcap + 重启内核，不再要求用户输密码。"""
     from usbnic_host.monitor import proxy
 
     config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
+    monkeypatch.setattr(proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []})
+    checks = iter([False, False, True])  # 修复前缺能力 → 补文件能力后仍需重启 → 重启后恢复
+    monkeypatch.setattr(proxy, "core_can_tproxy", lambda: next(checks, True))
     monkeypatch.setattr(
-        proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []}
+        proxy,
+        "ensure_core_capabilities",
+        lambda: {
+            "ok": True,
+            "changed": True,
+            "missing": ["cap_net_admin"],
+            "path": "/usr/bin/verge-mihomo",
+        },
     )
+    restarted: list[bool] = []
+    monkeypatch.setattr(
+        proxy, "restart_core", lambda cfg: restarted.append(True) or {"ok": True}
+    )
+    monkeypatch.setattr(proxy, "enable_tproxy", lambda *a, **k: {"ok": True, "kind": "tproxy"})
+    monkeypatch.setattr(proxy, "mark_proxy", lambda cfg, kind: None)
+    monkeypatch.setattr(proxy, "host_proxy_pref", lambda cfg: True)
+    monkeypatch.setattr(proxy, "_ensure_device_stats", lambda cfg: None)
+
+    result = proxy.set_proxy(config, True, "gateway")
+
+    assert result["ok"] is True
+    assert restarted  # 自动重启内核让新能力生效
+
+
+def test_set_proxy_reports_error_when_auto_grant_fails(monkeypatch) -> None:
+    """自动授权失败时才报错，并且不继续装表。"""
+    from usbnic_host.monitor import proxy
+
+    config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
+    monkeypatch.setattr(proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []})
     monkeypatch.setattr(proxy, "core_can_tproxy", lambda: False)
+    monkeypatch.setattr(
+        proxy,
+        "ensure_core_capabilities",
+        lambda: {"ok": False, "changed": False, "error": "setcap: not found"},
+    )
     installed: list[bool] = []
     monkeypatch.setattr(
         proxy, "enable_tproxy", lambda *a, **k: installed.append(True) or {"ok": True}
@@ -352,7 +388,5 @@ def test_set_proxy_fails_fast_without_cap_net_admin(monkeypatch) -> None:
     result = proxy.set_proxy(config, True, "gateway")
 
     assert result["ok"] is False
-    assert "cap_net_admin" in result["error"]
-    assert "cap_net_bind_service" in result["error"]
-    assert "setcap" in result["error"]
-    assert not installed  # 没有去装表
+    assert "自动授予内核能力失败" in result["error"]
+    assert not installed

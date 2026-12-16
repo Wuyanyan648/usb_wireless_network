@@ -14,6 +14,7 @@ from . import __version__, state
 from .api import create_app
 from .boot import detect_home_gateway
 from .config import Config
+from .monitor.clash import ensure_core_capabilities
 from .monitor.collector import Monitor
 from .net.modes import apply_mode, reinforce_mode
 
@@ -118,6 +119,17 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     logger = logging.getLogger("usbnic.host")
+
+    # Clash Verge 升级会替换内核二进制并丢掉文件能力，这里开机自动补回，
+    # 用户不需要再手动执行 sudo setcap（失败也不能阻止服务启动）。
+    try:
+        caps = ensure_core_capabilities()
+        if caps.get("changed"):
+            logger.info("已自动给 Clash 内核补能力：%s", caps.get("path"))
+        elif not caps.get("ok"):
+            logger.warning("自动给 Clash 内核补能力失败：%s", caps.get("error"))
+    except Exception:  # noqa: BLE001 - 补能力失败不能拖垮守护进程
+        logger.warning("自动给 Clash 内核补能力时出错", exc_info=True)
 
     if os.geteuid() != 0:
         logger.warning(
