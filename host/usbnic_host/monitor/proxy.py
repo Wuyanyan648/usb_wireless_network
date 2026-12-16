@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,22 @@ from .clash import (
 )
 from . import device_policy, rule_provider
 from .. import state
+
+# 装表 / 撤表 / 刷新会并发来自多个线程：启动重放、面板开关、吞吐采样的自动补装。
+# 两路同时跑会互相删除/重装表，最终把表撤掉却留下 mark（表现为代理刚开就掉）。
+_TPROXY_LOCK = threading.RLock()
+
+
+def _serialized(func):
+    """串行化 TPROXY 状态变更；同线程重入安全（RLock）。"""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _TPROXY_LOCK:
+            return func(*args, **kwargs)
+
+    return wrapper
+
 
 # nftables 表名与 TPROXY 策略路由表号，统一前缀便于精确清理
 NFT_TABLE = "usbnic"
@@ -213,6 +231,7 @@ def _ensure_core_privileges(config: Config) -> dict[str, Any]:
     return {"ok": True, "error": "", "steps": steps}
 
 
+@_serialized
 def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
     """按当前模式选择透明代理方式。
 
@@ -541,6 +560,7 @@ def _wait_ipv4_listener(config: Config, timeout: float = 3.0) -> dict[str, Any]:
     }
 
 
+@_serialized
 def cleanup_tproxy(config: Config, clear_port: bool = False) -> None:
     # 先让下游规则失效：否则表撤了、provider 还留着 10.x -> PROXY 的源地址规则
     rule_provider.sync(config, [])
@@ -662,6 +682,7 @@ def verify_tproxy(config: Config, prev_tun: bool) -> dict[str, Any]:
     }
 
 
+@_serialized
 def enable_tproxy(
     config: Config,
     iface: str | None = None,
@@ -914,6 +935,7 @@ def _auto_install(config: Config) -> dict[str, Any]:
     return set_tun(config, True)
 
 
+@_serialized
 def refresh_proxy_set(config: Config) -> dict[str, Any]:
     """按 ARP / DHCP 租约刷新 nft 集合（DHCP 换 IP 后仍能命中正确设备）。
 

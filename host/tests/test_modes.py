@@ -425,3 +425,33 @@ def test_restart_core_launches_via_systemd_run(monkeypatch) -> None:
     assert "--uid=" + _pwd.getpwuid(1000).pw_name in joined
     assert "--unit=usbnic-mihomo-" in joined
     assert joined.endswith("/usr/bin/verge-mihomo -d /tmp/d")
+
+
+def test_serialized_decorator_prevents_overlap() -> None:
+    """装表/撤表/刷新并发时必须串行，避免互相删除对方刚装的表。"""
+    import threading
+    import time
+
+    from usbnic_host.monitor.proxy import _serialized
+
+    running = 0
+    peak = 0
+    lock = threading.Lock()
+
+    @_serialized
+    def task() -> None:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.03)
+        with lock:
+            running -= 1
+
+    threads = [threading.Thread(target=task) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert peak == 1
