@@ -320,15 +320,23 @@ def test_gateway_failure_falls_back_and_rolls_back_autoconnect(monkeypatch) -> N
 
 
 def test_has_net_admin_bit() -> None:
-    from usbnic_host.monitor.clash import CAP_NET_ADMIN, has_net_admin
+    from usbnic_host.monitor.clash import (
+        CAP_NET_ADMIN,
+        CAP_NET_BIND_SERVICE,
+        has_net_admin,
+        has_net_bind_service,
+    )
 
     assert has_net_admin(0) is False
     assert has_net_admin(1 << CAP_NET_ADMIN) is True
     assert has_net_admin((1 << CAP_NET_ADMIN) | 0xFF) is True
+    assert has_net_bind_service(1 << CAP_NET_BIND_SERVICE) is True
+    # mihomo 只授了 net_admin+net_raw（0x3000）时仍未满足：UDP 回包需要 bind_service
+    assert has_net_bind_service(0x3000) is False
 
 
 def test_set_proxy_fails_fast_without_cap_net_admin(monkeypatch) -> None:
-    """内核无 CAP_NET_ADMIN 时直接给出可操作提示，不再装表后回滚。"""
+    """内核缺能力时直接给出可操作提示，不再装表后回滚。"""
     from usbnic_host.monitor import proxy
 
     config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
@@ -344,6 +352,7 @@ def test_set_proxy_fails_fast_without_cap_net_admin(monkeypatch) -> None:
     result = proxy.set_proxy(config, True, "gateway")
 
     assert result["ok"] is False
-    assert "CAP_NET_ADMIN" in result["error"]
+    assert "cap_net_admin" in result["error"]
+    assert "cap_net_bind_service" in result["error"]
     assert "setcap" in result["error"]
     assert not installed  # 没有去装表

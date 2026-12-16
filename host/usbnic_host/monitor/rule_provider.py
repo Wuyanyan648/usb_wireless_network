@@ -63,7 +63,8 @@ def reload(config: Config) -> dict[str, Any]:
             path,
             method=method,
             payload={} if method == "PUT" else None,
-            timeout=config.http_timeout,
+            # provider 热更新要重新解析清单，比状态查询慢，1.5s 容易误判
+            timeout=max(float(config.http_timeout), 5.0),
         )
         if result["ok"]:
             body = result["data"] if isinstance(result["data"], dict) else {}

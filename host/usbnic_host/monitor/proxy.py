@@ -60,8 +60,18 @@ def proxy_mark(config: Config) -> str:
 
 
 def clash_patch(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
-    """修改 mihomo 运行配置；新旧 Clash Verge 的控制口由 clash.request 适配。"""
-    result = clash_request(config, "/configs", method="PATCH", payload=payload)
+    """修改 mihomo 运行配置；新旧 Clash Verge 的控制口由 clash.request 适配。
+
+    PATCH /configs 会重建 TUN / 透明监听 / DNS，耗时远超状态查询；沿用状态
+    查询的 1.5s 超时会误判失败（关闭代理曾报 "timed out"，随后被自动重装）。
+    """
+    result = clash_request(
+        config,
+        "/configs",
+        method="PATCH",
+        payload=payload,
+        timeout=max(float(config.http_timeout), 8.0),
+    )
     return {
         "ok": bool(result["ok"]),
         "status": int(result["status"]),
@@ -149,11 +159,15 @@ def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
     默认客户端模式只有本机流量，直接使用 TUN。
     """
     if not enable:
+        # 先落"总开关关闭"的意图，再清理规则：否则清理阶段若某步失败，记录仍是
+        # 开启，_auto_install 会每隔 30 秒把表重新装回来，与用户的关闭意图打架
+        clear_proxy_mark(config)
+        saved = state.load(config.data_dir)
+        if saved:
+            state.save(config.data_dir, saved["mode"], False, explicit=True)
         # 关闭时两种接管方式都要清理，避免规则残留
         cleanup_tproxy(config, clear_port=True)
         result = clash_patch(config, {"tun": {"enable": False}})
-        if result["ok"]:
-            clear_proxy_mark(config)
         _ensure_device_stats(config)
         return {"ok": result["ok"], "error": result["error"], "steps": [result]}
     # 内核没运行就自动拉起；已运行则直接复用
@@ -164,15 +178,16 @@ def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
             "error": str(ensured.get("error") or "Clash 启动失败"),
             "steps": ensured.get("steps", []),
         }
-    # TUN 与 TPROXY 都需要 CAP_NET_ADMIN；缺能力时监听口照样能起、装表也成功，
-    # 但透明查表会拒绝该套接字，下游包全被丢弃。提前失败并给出可操作提示。
+    # TUN 与 TPROXY 需要 CAP_NET_ADMIN，UDP 回包还需要 CAP_NET_BIND_SERVICE；
+    # 缺能力时监听口照样能起、装表也成功，但透明查表会拒绝套接字或 UDP 回包
+    # 被内核拒绝（TCP 正常、QUIC 静默丢包）。提前失败并给出可操作提示。
     if core_can_tproxy() is False:
         error = (
-            "Clash 内核以普通用户运行，缺少 CAP_NET_ADMIN，无法创建 TUN/TPROXY "
-            "透明套接字（内核日志：Start TProxy server error: operation not permitted）。"
-            "请给内核授权后重启内核："
-            "sudo setcap cap_net_admin,cap_net_raw+ep $(command -v verge-mihomo)，"
-            "或在 Clash Verge 中启用服务模式（以内核 root 运行）"
+            "Clash 内核权限不足（当前以普通用户运行）：需要 "
+            "cap_net_admin（TUN/透明套接字）与 cap_net_bind_service（UDP 回包）。"
+            "请授权后重启内核："
+            "sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep "
+            "$(command -v verge-mihomo)，或在 Clash Verge 中启用服务模式"
         )
         return {
             "ok": False,

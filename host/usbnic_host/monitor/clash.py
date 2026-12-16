@@ -448,10 +448,17 @@ def _core_pids() -> list[int]:
 
 # TUN / TPROXY 都要 CAP_NET_ADMIN：建 tun 接口、以及给监听套接字设 IP_TRANSPARENT。
 CAP_NET_ADMIN = 12
+# UDP 回包套接字要绑到服务器地址端口（443/53 都小于 1024），需要该能力；
+# 缺了它 TCP 正常、UDP 静默丢包（内核 bind 返回 EACCES）。
+CAP_NET_BIND_SERVICE = 10
 
 
 def has_net_admin(cap_eff: int) -> bool:
     return bool(cap_eff & (1 << CAP_NET_ADMIN))
+
+
+def has_net_bind_service(cap_eff: int) -> bool:
+    return bool(cap_eff & (1 << CAP_NET_BIND_SERVICE))
 
 
 def core_capabilities() -> int | None:
@@ -472,17 +479,19 @@ def core_capabilities() -> int | None:
 
 
 def core_can_tproxy() -> bool | None:
-    """内核是否有 CAP_NET_ADMIN。None 表示无法判断，调用方不应据此阻断。
+    """内核是否具备 TUN/TPROXY 所需的全部能力。None 表示无法判断，不阻断。
 
-    Clash Verge 的 sidecar 模式以内核属主用户运行，没有该能力时
-    `IP_TRANSPARENT` 会 EPERM：监听口能起来、装表也成功，但内核的 tproxy
-    查表拒绝这个非透明套接字，下游包全被丢弃（表现为规则命中但 mihomo
-    零连接）。提前判定可以给出可操作的提示，而不是装表后再回滚。
+    Clash Verge 的 sidecar 模式以内核属主用户运行：
+    - 缺 CAP_NET_ADMIN：`IP_TRANSPARENT` EPERM，监听口能起、装表也成功，但
+      内核 tproxy 查表拒绝该套接字，下游包全被丢弃（规则命中但零连接）。
+    - 缺 CAP_NET_BIND_SERVICE：UDP 回包要绑服务器地址端口（443/53），bind 返回
+      EACCES，表现为 TCP 正常、QUIC/UDP 静默丢包。
+    两者都不会让开启步骤报错，所以必须提前判定。
     """
     caps = core_capabilities()
     if caps is None:
         return None
-    return has_net_admin(caps)
+    return has_net_admin(caps) and has_net_bind_service(caps)
 
 
 def _service_available(config: Config) -> bool:
