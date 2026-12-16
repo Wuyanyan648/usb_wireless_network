@@ -317,3 +317,33 @@ def test_gateway_failure_falls_back_and_rolls_back_autoconnect(monkeypatch) -> N
     # 回退到 client 会确保上行，恢复默认上网
     assert any(s["name"] == config.uplink_connection for s in result["steps"])
     assert "已回退到 client" in result["error"]
+
+
+def test_has_net_admin_bit() -> None:
+    from usbnic_host.monitor.clash import CAP_NET_ADMIN, has_net_admin
+
+    assert has_net_admin(0) is False
+    assert has_net_admin(1 << CAP_NET_ADMIN) is True
+    assert has_net_admin((1 << CAP_NET_ADMIN) | 0xFF) is True
+
+
+def test_set_proxy_fails_fast_without_cap_net_admin(monkeypatch) -> None:
+    """内核无 CAP_NET_ADMIN 时直接给出可操作提示，不再装表后回滚。"""
+    from usbnic_host.monitor import proxy
+
+    config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
+    monkeypatch.setattr(
+        proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []}
+    )
+    monkeypatch.setattr(proxy, "core_can_tproxy", lambda: False)
+    installed: list[bool] = []
+    monkeypatch.setattr(
+        proxy, "enable_tproxy", lambda *a, **k: installed.append(True) or {"ok": True}
+    )
+
+    result = proxy.set_proxy(config, True, "gateway")
+
+    assert result["ok"] is False
+    assert "CAP_NET_ADMIN" in result["error"]
+    assert "setcap" in result["error"]
+    assert not installed  # 没有去装表

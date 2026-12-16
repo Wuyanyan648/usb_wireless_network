@@ -446,6 +446,45 @@ def _core_pids() -> list[int]:
     return pids
 
 
+# TUN / TPROXY 都要 CAP_NET_ADMIN：建 tun 接口、以及给监听套接字设 IP_TRANSPARENT。
+CAP_NET_ADMIN = 12
+
+
+def has_net_admin(cap_eff: int) -> bool:
+    return bool(cap_eff & (1 << CAP_NET_ADMIN))
+
+
+def core_capabilities() -> int | None:
+    """读正在运行内核的 CapEff 位图；没有内核或读不到时返回 None。"""
+    for pid in _core_pids():
+        try:
+            raw = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            if not line.startswith("CapEff:"):
+                continue
+            try:
+                return int(line.split()[1], 16)
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def core_can_tproxy() -> bool | None:
+    """内核是否有 CAP_NET_ADMIN。None 表示无法判断，调用方不应据此阻断。
+
+    Clash Verge 的 sidecar 模式以内核属主用户运行，没有该能力时
+    `IP_TRANSPARENT` 会 EPERM：监听口能起来、装表也成功，但内核的 tproxy
+    查表拒绝这个非透明套接字，下游包全被丢弃（表现为规则命中但 mihomo
+    零连接）。提前判定可以给出可操作的提示，而不是装表后再回滚。
+    """
+    caps = core_capabilities()
+    if caps is None:
+        return None
+    return has_net_admin(caps)
+
+
 def _service_available(config: Config) -> bool:
     """旧版 Clash Verge 服务的 TCP API。
 

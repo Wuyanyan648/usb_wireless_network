@@ -9,7 +9,7 @@ from typing import Any
 from ..config import Config
 from ..exec import run
 from ..util import read_text
-from .clash import ensure_clash, request as clash_request
+from .clash import core_can_tproxy, ensure_clash, request as clash_request
 from . import device_policy, rule_provider
 from .. import state
 
@@ -163,6 +163,21 @@ def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
             "ok": False,
             "error": str(ensured.get("error") or "Clash 启动失败"),
             "steps": ensured.get("steps", []),
+        }
+    # TUN 与 TPROXY 都需要 CAP_NET_ADMIN；缺能力时监听口照样能起、装表也成功，
+    # 但透明查表会拒绝该套接字，下游包全被丢弃。提前失败并给出可操作提示。
+    if core_can_tproxy() is False:
+        error = (
+            "Clash 内核以普通用户运行，缺少 CAP_NET_ADMIN，无法创建 TUN/TPROXY "
+            "透明套接字（内核日志：Start TProxy server error: operation not permitted）。"
+            "请给内核授权后重启内核："
+            "sudo setcap cap_net_admin,cap_net_raw+ep $(command -v verge-mihomo)，"
+            "或在 Clash Verge 中启用服务模式（以内核 root 运行）"
+        )
+        return {
+            "ok": False,
+            "error": error,
+            "steps": [{"name": "capability", "ok": False, "detail": error}],
         }
     if mode == "hotspot":
         result = enable_tproxy(config, mode="hotspot")
