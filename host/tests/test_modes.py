@@ -67,6 +67,91 @@ def test_tproxy_ruleset_excludes_direct_devices() -> None:
     )
 
 
+def test_tproxy_ruleset_counts_only_new_connections() -> None:
+    """校验窗口只认新建连接：装表前已建立的长连接不走 TPROXY。"""
+    ruleset = tproxy_ruleset(Config(gateway_iface="enx-test"))
+    assert "ct state new meta l4proto { tcp, udp } counter" in ruleset
+
+
+def test_verify_tproxy_ignores_established_traffic(monkeypatch) -> None:
+    """只有已建立的长连接在传输时，不能判成黑洞回滚。"""
+    from usbnic_host.monitor import proxy
+
+    config = Config(tproxy_verify_seconds=0.05)
+    rolled_back: list[bool] = []
+    monkeypatch.setattr(proxy, "tproxy_status", lambda: {"new_packets": 0})
+    monkeypatch.setattr(proxy, "_downstream_connections", lambda cfg: 0)
+    monkeypatch.setattr(
+        proxy, "_rollback_tproxy", lambda cfg, prev: rolled_back.append(True)
+    )
+
+    verdict = proxy.verify_tproxy(config, prev_tun=False)
+
+    assert verdict["ok"] is True
+    assert not rolled_back
+    assert "没有新建连接" in verdict["detail"]
+
+
+def test_verify_tproxy_rolls_back_when_new_flows_blackholed(monkeypatch) -> None:
+    """有新建连接命中规则、mihomo 却始终没看到下游连接，才是真黑洞。"""
+    from usbnic_host.monitor import proxy
+
+    config = Config(tproxy_verify_seconds=0.05)
+    rolled_back: list[bool] = []
+    counts = iter([10, 13])  # 窗口前 / 窗口后：新增 3 个新建连接包
+    monkeypatch.setattr(proxy, "tproxy_status", lambda: {"new_packets": next(counts)})
+    monkeypatch.setattr(proxy, "_downstream_connections", lambda cfg: 0)
+    monkeypatch.setattr(
+        proxy, "_rollback_tproxy", lambda cfg, prev: rolled_back.append(True)
+    )
+
+    verdict = proxy.verify_tproxy(config, prev_tun=False)
+
+    assert verdict["ok"] is False
+    assert rolled_back
+    assert "已自动撤表回滚" in verdict["detail"]
+
+
+def test_tproxy_status_separates_new_flow_counter(monkeypatch) -> None:
+    """new_packets 只统计带 ct state new 的计数器，不受其它 counter 影响。"""
+    import json as _json
+
+    from usbnic_host.monitor import proxy
+
+    body = {
+        "nftables": [
+            {
+                "rule": {
+                    "expr": [
+                        {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": "new"}},
+                        {"match": {"op": "in", "left": {"meta": {"key": "l4proto"}}}},
+                        {"counter": {"packets": 5, "bytes": 400}},
+                    ]
+                }
+            },
+            {
+                "rule": {
+                    "expr": [
+                        {"match": {"op": "in", "left": {"meta": {"key": "l4proto"}}}},
+                        {"tproxy": {"port": 7896}},
+                        {"counter": {"packets": 99, "bytes": 9999}},
+                    ]
+                }
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        proxy, "run", lambda *args, **kwargs: (0, _json.dumps(body), "")
+    )
+    monkeypatch.setattr(proxy, "src_valid_mark", lambda: "0")
+
+    status = proxy.tproxy_status()
+
+    assert status["new_packets"] == 5
+    assert status["packets"] == 99
+    assert status["matched"] == 104
+
+
 def test_tproxy_ruleset_for_hotspot() -> None:
     config = Config(clash_tproxy_port=7896)
     ruleset = tproxy_ruleset(config, "wlx-test", "192.168.50.0/24")

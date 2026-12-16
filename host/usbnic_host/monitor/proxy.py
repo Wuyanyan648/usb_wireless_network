@@ -309,9 +309,11 @@ def tproxy_ruleset(
         # 直连集合优先于白名单与 tproxy：显式直连的设备永不被劫持
         f"{direct_rule}"
         f"{proxy_rule}"
-        # 先统计"匹配到规则"的包，再统计"成功交给 tproxy"的包。
-        # 两者不相等时，说明命中了但套接字没接住（下游会黑洞），据此自动回滚。
-        "        meta l4proto { tcp, udp } counter\n"
+        # 只统计"新建连接"的包：TPROXY 只接管新连接，装表前已建立的流会继续
+        # 走 NAT（返回直连），这部分流量永远进不了 mihomo。若把全部下行包都
+        # 计入，正在下载/看视频时校验必然误判成黑洞并回滚（`ct state new` 只
+        # 命中每条流的首包，避免这个假阳性）。
+        "        ct state new meta l4proto { tcp, udp } counter\n"
         f"        meta l4proto {{ tcp, udp }} tproxy to :{config.clash_tproxy_port} "
         "meta mark set 1 counter accept\n"
         "    }\n"
@@ -534,49 +536,42 @@ def _rollback_tproxy(config: Config, prev_tun: bool) -> None:
         set_tun(config, False)
 
 
-def _lan_bytes(config: Config) -> int:
-    """下游统计表里的累计字节，用来判断窗口内下游到底有没有流量。"""
-    from . import device_stats
-
-    try:
-        counters = device_stats.read_counters()
-    except Exception:  # noqa: BLE001 - 统计失败不能拖垮回滚判断
-        return 0
-    return sum(int(item.get("rx", 0)) + int(item.get("tx", 0)) for item in counters.values())
-
-
 def verify_tproxy(config: Config, prev_tun: bool) -> dict[str, Any]:
-    """装表后的安全窗口：下游有流量却进不了 mihomo，就立刻自动撤表。
+    """装表后的安全窗口：新建连接进不了 mihomo 才判定黑洞并撤表。
 
-    不能只看 nft 的 counter：隔离环境实测表明，tproxy 没接住包时后面的
-    counter 仍会累加，计数器无法区分"接住了"和"黑洞了"。唯一可靠的信号
-    是 mihomo 的连接表里有没有下游源地址。
+    判定依据是 nft 里带 `ct state new` 的计数器，而不是下游总流量：
+    TPROXY 只接管新连接，装表前已建立的下载/视频流会继续走 NAT，这部分
+    流量永远进不了 mihomo。按总流量判断会在设备正在下载时必然误判回滚
+    （曾出现 675 KB 下行 + mihomo 0 连接就撤表的假阳性）。
+
+    因此：窗口内没有新建连接 → 无从判断，保持现状；有新建连接但 mihomo
+    始终没看到下游连接 → 真黑洞，撤表回滚。
     """
     window = float(config.tproxy_verify_seconds or 0)
     if window <= 0:
         return {"ok": True, "detail": "未启用校验"}
-    lan_before = _lan_bytes(config)
+    new_before = int(tproxy_status().get("new_packets") or 0)
     deadline = time.monotonic() + window
     while True:
         if _downstream_connections(config) > 0:
             return {"ok": True, "detail": "mihomo 已看到下游连接"}
         if time.monotonic() >= deadline:
             break
-        time.sleep(1.0)
-    lan_delta = _lan_bytes(config) - lan_before
-    if lan_delta > 256 * 1024:
-        _rollback_tproxy(config, prev_tun)
+        time.sleep(0.25)
+    new_delta = int(tproxy_status().get("new_packets") or 0) - new_before
+    if new_delta <= 0:
         return {
-            "ok": False,
-            "rolled_back": True,
-            "detail": (
-                f"窗口内下游有 {lan_delta // 1024} KB 流量，但 mihomo 没有任何下游连接，"
-                "已自动撤表回滚"
-            ),
+            "ok": True,
+            "detail": "窗口内下游没有新建连接（已在传输的长连接不走 TPROXY），无法判断，未回滚",
         }
+    _rollback_tproxy(config, prev_tun)
     return {
-        "ok": True,
-        "detail": f"窗口内下游流量仅 {max(lan_delta, 0) // 1024} KB，无法判断，未回滚",
+        "ok": False,
+        "rolled_back": True,
+        "detail": (
+            f"窗口内有 {new_delta} 个下游新建连接包命中代理规则，但 mihomo 没有"
+            "任何下游连接，已自动撤表回滚"
+        ),
     }
 
 
@@ -883,11 +878,31 @@ def refresh_proxy_set(config: Config) -> dict[str, Any]:
     }
 
 
+def _rule_has_ct_state_new(exprs: list[Any]) -> bool:
+    """判断规则里是否带 `ct state new` 条件（新建连接计数规则）。"""
+    for expr in exprs:
+        if not isinstance(expr, dict):
+            continue
+        match = expr.get("match")
+        if not isinstance(match, dict):
+            continue
+        for side in ("left", "right"):
+            node = match.get(side)
+            if not isinstance(node, dict):
+                continue
+            ct = node.get("ct")
+            if isinstance(ct, dict) and ct.get("key") == "state":
+                return True
+    return False
+
+
 def tproxy_status() -> dict[str, Any]:
     """读取 TPROXY 规则的真实状态：表是否存在、规则是否命中（counter）。
 
     只看"表存在"会把"规则装上了但没匹配任何包"误判成已接管，这正是下游
     流量被 masquerade 成 198.18.0.1 时面板仍显示正常的原因。
+    `new_packets` 只统计带 `ct state new` 的计数器，即真正的"新建连接"，
+    用于校验窗口判断，不受装表前已建立的长连接干扰。
     """
     rc, out, err = run(["nft", "-j", "list", "table", "ip", NFT_TABLE], timeout=2.0)
     mark = src_valid_mark()
@@ -896,6 +911,7 @@ def tproxy_status() -> dict[str, Any]:
             "installed": False,
             "rule": False,
             "packets": 0,
+            "new_packets": 0,
             "matched": 0,
             "bytes": 0,
             "src_valid_mark": mark,
@@ -904,6 +920,7 @@ def tproxy_status() -> dict[str, Any]:
     packets = 0
     packets_bytes = 0
     matched = 0
+    new_packets = 0
     seen_rule = False
     try:
         data = json.loads(out)
@@ -913,23 +930,27 @@ def tproxy_status() -> dict[str, Any]:
                 continue
             exprs = rule.get("expr") or []
             has_tproxy = any(isinstance(expr, dict) and "tproxy" in expr for expr in exprs)
+            has_new = _rule_has_ct_state_new(exprs)
             for expr in exprs:
                 if not (isinstance(expr, dict) and "counter" in expr):
                     continue
                 counter = expr.get("counter") or {}
                 count = int(counter.get("packets") or 0)
                 matched += count
+                if has_new:
+                    new_packets += count
                 if has_tproxy:
                     packets += count
                     packets_bytes = int(counter.get("bytes") or 0)
             seen_rule = seen_rule or has_tproxy
         if seen_rule is False:
-            return {"installed": True, "rule": False, "packets": 0, "matched": 0,
-                    "bytes": 0, "src_valid_mark": mark, "error": ""}
+            return {"installed": True, "rule": False, "packets": 0, "new_packets": 0,
+                    "matched": 0, "bytes": 0, "src_valid_mark": mark, "error": ""}
         return {
             "installed": True,
             "rule": True,
             "packets": packets,
+            "new_packets": new_packets,
             "matched": matched,
             "bytes": packets_bytes,
             "src_valid_mark": mark,
@@ -940,6 +961,7 @@ def tproxy_status() -> dict[str, Any]:
             "installed": True,
             "rule": False,
             "packets": 0,
+            "new_packets": 0,
             "matched": 0,
             "bytes": 0,
             "src_valid_mark": mark,
