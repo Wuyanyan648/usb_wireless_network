@@ -572,6 +572,62 @@ def _core_process(pid: int) -> tuple[list[str], int] | None:
     return None
 
 
+def _launch_core(config: Config, argv: list[str], uid: int) -> dict[str, Any]:
+    """以原属主在独立 cgroup 里拉起内核。
+
+    不能直接 Popen：内核会落到 usbnicd 的 cgroup 里，而 usbnicd.service 的
+    KillMode=control-group，systemctl stop/restart usbnicd 会把内核一起杀掉。
+    优先用 systemd-run 起临时服务，systemd 不可用时退回 runuser + Popen。
+    """
+    user = ""
+    if uid != 0:
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return {"ok": False, "error": f"无法解析内核属主 uid={uid}"}
+    log_path = Path(config.data_dir) / "core-restart.log"
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run:
+        unit = f"usbnic-mihomo-{int(time.time())}"
+        cmd = [
+            systemd_run,
+            "--quiet",
+            "--collect",
+            f"--unit={unit}",
+            "--property",
+            f"StandardOutput=append:{log_path}",
+            "--property",
+            "StandardError=inherit",
+        ]
+        if user:
+            cmd.append(f"--uid={user}")
+        cmd.extend(argv)
+        rc, out, err = run(cmd, timeout=15.0)
+        if rc == 0:
+            return {"ok": True, "error": ""}
+        fallback_error = (err or out).strip()
+    else:
+        fallback_error = "systemd-run 不可用"
+
+    # 兜底：直接拉起（能恢复服务，只是随后随 usbnicd 重启而终止）
+    cmd = argv
+    if user:
+        cmd = ["runuser", "-u", user, "--"] + argv
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "ab")
+    except OSError:
+        log = subprocess.DEVNULL  # type: ignore[assignment]
+    try:
+        subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
+    except OSError as exc:
+        return {"ok": False, "error": f"{fallback_error}；直接拉起失败：{exc}"}
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+    return {"ok": True, "error": "", "detail": f"systemd-run 失败（{fallback_error}），已直接拉起"}
+
+
 def restart_core(config: Config) -> dict[str, Any]:
     """按原属主与原参数重启内核，让新补的能力生效。
 
@@ -596,31 +652,16 @@ def restart_core(config: Config) -> dict[str, Any]:
         run(["kill", "-9", str(pid)], timeout=5.0)
         time.sleep(0.5)
 
-    cmd = argv
-    if uid != 0:
-        try:
-            cmd = ["runuser", "-u", pwd.getpwuid(uid).pw_name, "--"] + argv
-        except KeyError:
-            return {"ok": False, "restarted": True, "error": f"无法解析内核属主 uid={uid}"}
-    log_path = Path(config.data_dir) / "core-restart.log"
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log = open(log_path, "ab")
-    except OSError:
-        log = subprocess.DEVNULL  # type: ignore[assignment]
-    try:
-        subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
-    except OSError as exc:
-        return {"ok": False, "restarted": True, "error": str(exc)}
-    finally:
-        if log is not subprocess.DEVNULL:
-            log.close()
+    launched = _launch_core(config, argv, uid)
+    if not launched.get("ok"):
+        return {"ok": False, "restarted": True, "error": str(launched.get("error") or "")}
 
     deadline = time.monotonic() + 25.0
     while time.monotonic() < deadline:
         reset_endpoint_cache()
         if clash_running(config):
-            return {"ok": True, "restarted": True, "detail": f"内核已按 uid={uid} 重启"}
+            detail = launched.get("detail") or f"内核已按 uid={uid} 重启"
+            return {"ok": True, "restarted": True, "detail": detail}
         time.sleep(0.5)
     return {"ok": False, "restarted": True, "error": "内核重启后控制口未就绪"}
 

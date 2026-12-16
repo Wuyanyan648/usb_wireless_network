@@ -390,3 +390,38 @@ def test_set_proxy_reports_error_when_auto_grant_fails(monkeypatch) -> None:
     assert result["ok"] is False
     assert "自动授予内核能力失败" in result["error"]
     assert not installed
+
+
+def test_restart_core_launches_via_systemd_run(monkeypatch) -> None:
+    """内核重启必须走 systemd-run，避免留在 usbnicd cgroup 里被一起杀掉。"""
+    import pwd as _pwd
+
+    from usbnic_host.monitor import clash
+
+    config = Config()
+    argv = ["/usr/bin/verge-mihomo", "-d", "/tmp/d"]
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr(clash, "_core_pids", lambda: [999999])
+    monkeypatch.setattr(clash, "_core_process", lambda pid: (argv, 1000))
+    monkeypatch.setattr(
+        clash, "run", lambda cmd, **kw: calls.append(list(cmd)) or (0, "", "")
+    )
+    monkeypatch.setattr(clash, "reset_endpoint_cache", lambda: None)
+    monkeypatch.setattr(clash, "clash_running", lambda cfg: True)
+    monkeypatch.setattr(
+        clash.shutil,
+        "which",
+        lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None,
+    )
+
+    result = clash.restart_core(config)
+
+    assert result["ok"] is True
+    assert result["restarted"] is True
+    launches = [c for c in calls if c and c[0] == "/usr/bin/systemd-run"]
+    assert launches, calls
+    joined = " ".join(launches[0])
+    assert "--uid=" + _pwd.getpwuid(1000).pw_name in joined
+    assert "--unit=usbnic-mihomo-" in joined
+    assert joined.endswith("/usr/bin/verge-mihomo -d /tmp/d")
