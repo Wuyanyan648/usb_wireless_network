@@ -3,7 +3,6 @@ from __future__ import annotations
 import glob
 import json
 import os
-import pwd
 import shutil
 import socket
 import stat
@@ -548,122 +547,6 @@ def ensure_core_capabilities() -> dict[str, Any]:
         "missing": missing,
         "error": "" if rc == 0 else (err or out).strip(),
     }
-
-
-def _core_process(pid: int) -> tuple[list[str], int] | None:
-    """读内核的命令行与原属主 uid；读取失败返回 None。"""
-    try:
-        argv = [
-            item.decode("utf-8", "replace")
-            for item in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-            if item
-        ]
-        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if not argv:
-        return None
-    for line in status.splitlines():
-        if line.startswith("Uid:"):
-            try:
-                return argv, int(line.split()[1])
-            except (IndexError, ValueError):
-                return None
-    return None
-
-
-def _launch_core(config: Config, argv: list[str], uid: int) -> dict[str, Any]:
-    """以原属主在独立 cgroup 里拉起内核。
-
-    不能直接 Popen：内核会落到 usbnicd 的 cgroup 里，而 usbnicd.service 的
-    KillMode=control-group，systemctl stop/restart usbnicd 会把内核一起杀掉。
-    优先用 systemd-run 起临时服务，systemd 不可用时退回 runuser + Popen。
-    """
-    user = ""
-    if uid != 0:
-        try:
-            user = pwd.getpwuid(uid).pw_name
-        except KeyError:
-            return {"ok": False, "error": f"无法解析内核属主 uid={uid}"}
-    log_path = Path(config.data_dir) / "core-restart.log"
-    systemd_run = shutil.which("systemd-run")
-    if systemd_run:
-        unit = f"usbnic-mihomo-{int(time.time())}"
-        cmd = [
-            systemd_run,
-            "--quiet",
-            "--collect",
-            f"--unit={unit}",
-            "--property",
-            f"StandardOutput=append:{log_path}",
-            "--property",
-            "StandardError=inherit",
-        ]
-        if user:
-            cmd.append(f"--uid={user}")
-        cmd.extend(argv)
-        rc, out, err = run(cmd, timeout=15.0)
-        if rc == 0:
-            return {"ok": True, "error": ""}
-        fallback_error = (err or out).strip()
-    else:
-        fallback_error = "systemd-run 不可用"
-
-    # 兜底：直接拉起（能恢复服务，只是随后随 usbnicd 重启而终止）
-    cmd = argv
-    if user:
-        cmd = ["runuser", "-u", user, "--"] + argv
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log = open(log_path, "ab")
-    except OSError:
-        log = subprocess.DEVNULL  # type: ignore[assignment]
-    try:
-        subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
-    except OSError as exc:
-        return {"ok": False, "error": f"{fallback_error}；直接拉起失败：{exc}"}
-    finally:
-        if log is not subprocess.DEVNULL:
-            log.close()
-    return {"ok": True, "error": "", "detail": f"systemd-run 失败（{fallback_error}），已直接拉起"}
-
-
-def restart_core(config: Config) -> dict[str, Any]:
-    """按原属主与原参数重启内核，让新补的能力生效。
-
-    只在内核已在运行且能力刚补齐时调用；以原用户身份重启（usbnicd 是 root），
-    避免内核变成 root 进程后与 Clash Verge 的属主/权限预期不一致。
-    """
-    pids = _core_pids()
-    if not pids:
-        return {"ok": True, "restarted": False, "detail": "内核未运行，无需重启"}
-    pid = pids[0]
-    info = _core_process(pid)
-    if info is None:
-        return {"ok": False, "restarted": False, "error": "读取内核进程信息失败"}
-    argv, uid = info
-    run(["kill", str(pid)], timeout=5.0)
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        if not Path(f"/proc/{pid}").exists():
-            break
-        time.sleep(0.2)
-    else:
-        run(["kill", "-9", str(pid)], timeout=5.0)
-        time.sleep(0.5)
-
-    launched = _launch_core(config, argv, uid)
-    if not launched.get("ok"):
-        return {"ok": False, "restarted": True, "error": str(launched.get("error") or "")}
-
-    deadline = time.monotonic() + 25.0
-    while time.monotonic() < deadline:
-        reset_endpoint_cache()
-        if clash_running(config):
-            detail = launched.get("detail") or f"内核已按 uid={uid} 重启"
-            return {"ok": True, "restarted": True, "detail": detail}
-        time.sleep(0.5)
-    return {"ok": False, "restarted": True, "error": "内核重启后控制口未就绪"}
 
 
 def _service_available(config: Config) -> bool:

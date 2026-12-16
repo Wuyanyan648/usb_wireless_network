@@ -335,14 +335,12 @@ def test_has_net_admin_bit() -> None:
     assert has_net_bind_service(0x3000) is False
 
 
-def test_set_proxy_auto_grants_caps_and_restarts(monkeypatch) -> None:
-    """缺能力时由 usbnicd 自动 setcap + 重启内核，不再要求用户输密码。"""
+def test_set_proxy_auto_grants_caps_without_restarting_core(monkeypatch) -> None:
+    """缺文件能力时自动 setcap，但绝不杀/另起内核（内核归 Clash Verge 托管）。"""
     from usbnic_host.monitor import proxy
 
     config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
     monkeypatch.setattr(proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []})
-    checks = iter([False, False, True])  # 修复前缺能力 → 补文件能力后仍需重启 → 重启后恢复
-    monkeypatch.setattr(proxy, "core_can_tproxy", lambda: next(checks, True))
     monkeypatch.setattr(
         proxy,
         "ensure_core_capabilities",
@@ -353,10 +351,29 @@ def test_set_proxy_auto_grants_caps_and_restarts(monkeypatch) -> None:
             "path": "/usr/bin/verge-mihomo",
         },
     )
-    restarted: list[bool] = []
+    # 文件能力已补，但当前运行中的内核仍是旧权限
+    monkeypatch.setattr(proxy, "core_can_tproxy", lambda: False)
+    installed: list[bool] = []
     monkeypatch.setattr(
-        proxy, "restart_core", lambda cfg: restarted.append(True) or {"ok": True}
+        proxy, "enable_tproxy", lambda *a, **k: installed.append(True) or {"ok": True}
     )
+
+    result = proxy.set_proxy(config, True, "gateway")
+
+    assert result["ok"] is False
+    assert "重启" in result["error"] and "Clash Verge" in result["error"]
+    assert not installed  # 不装表，也不动内核
+    assert any(step["name"] == "core-setcap" for step in result["steps"])
+
+
+def test_set_proxy_proceeds_when_caps_ready(monkeypatch) -> None:
+    """内核能力就绪时正常进入 TPROXY 安装。"""
+    from usbnic_host.monitor import proxy
+
+    config = Config(gateway_iface="enx-test", lan_cidr="10.10.10.0/24")
+    monkeypatch.setattr(proxy, "ensure_clash", lambda cfg: {"ok": True, "steps": []})
+    monkeypatch.setattr(proxy, "ensure_core_capabilities", lambda: {"ok": True, "changed": False, "missing": [], "path": "/usr/bin/verge-mihomo"})
+    monkeypatch.setattr(proxy, "core_can_tproxy", lambda: True)
     monkeypatch.setattr(proxy, "enable_tproxy", lambda *a, **k: {"ok": True, "kind": "tproxy"})
     monkeypatch.setattr(proxy, "mark_proxy", lambda cfg, kind: None)
     monkeypatch.setattr(proxy, "host_proxy_pref", lambda cfg: True)
@@ -365,7 +382,6 @@ def test_set_proxy_auto_grants_caps_and_restarts(monkeypatch) -> None:
     result = proxy.set_proxy(config, True, "gateway")
 
     assert result["ok"] is True
-    assert restarted  # 自动重启内核让新能力生效
 
 
 def test_set_proxy_reports_error_when_auto_grant_fails(monkeypatch) -> None:
@@ -390,41 +406,6 @@ def test_set_proxy_reports_error_when_auto_grant_fails(monkeypatch) -> None:
     assert result["ok"] is False
     assert "自动授予内核能力失败" in result["error"]
     assert not installed
-
-
-def test_restart_core_launches_via_systemd_run(monkeypatch) -> None:
-    """内核重启必须走 systemd-run，避免留在 usbnicd cgroup 里被一起杀掉。"""
-    import pwd as _pwd
-
-    from usbnic_host.monitor import clash
-
-    config = Config()
-    argv = ["/usr/bin/verge-mihomo", "-d", "/tmp/d"]
-    calls: list[list[str]] = []
-
-    monkeypatch.setattr(clash, "_core_pids", lambda: [999999])
-    monkeypatch.setattr(clash, "_core_process", lambda pid: (argv, 1000))
-    monkeypatch.setattr(
-        clash, "run", lambda cmd, **kw: calls.append(list(cmd)) or (0, "", "")
-    )
-    monkeypatch.setattr(clash, "reset_endpoint_cache", lambda: None)
-    monkeypatch.setattr(clash, "clash_running", lambda cfg: True)
-    monkeypatch.setattr(
-        clash.shutil,
-        "which",
-        lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None,
-    )
-
-    result = clash.restart_core(config)
-
-    assert result["ok"] is True
-    assert result["restarted"] is True
-    launches = [c for c in calls if c and c[0] == "/usr/bin/systemd-run"]
-    assert launches, calls
-    joined = " ".join(launches[0])
-    assert "--uid=" + _pwd.getpwuid(1000).pw_name in joined
-    assert "--unit=usbnic-mihomo-" in joined
-    assert joined.endswith("/usr/bin/verge-mihomo -d /tmp/d")
 
 
 def test_serialized_decorator_prevents_overlap() -> None:

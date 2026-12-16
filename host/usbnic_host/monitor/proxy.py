@@ -15,7 +15,6 @@ from .clash import (
     core_can_tproxy,
     ensure_clash,
     ensure_core_capabilities,
-    restart_core,
     request as clash_request,
 )
 from . import device_policy, rule_provider
@@ -175,56 +174,43 @@ def set_host_proxy(config: Config, enabled: bool) -> dict[str, Any]:
 
 
 def _ensure_core_privileges(config: Config) -> dict[str, Any]:
-    """确保内核具备 TUN/TPROXY 能力：缺失时自动 setcap，并按需重启内核。
+    """确保内核具备 TUN/TPROXY 能力：缺失时自动 setcap，不杀/不另起内核。
 
-    usbnicd 以 root 运行，这一步由它代劳，用户不需要手动执行 sudo setcap；
+    usbnicd 以 root 运行，setcap 由它代劳，用户不需要手动执行 sudo；
     Clash Verge 升级替换内核二进制、能力位丢失后也会在这里自动补回。
+
+    这里不杀也不另起内核：内核归 Clash Verge 托管时，脱离 GUI 拉起一个
+    「外部内核」会让 GUI 下次启动时以 "a core process is already running"
+    拒绝启动。文件能力持久写在二进制上，Clash Verge 重拉内核时自带权限；
+    若当前运行中的旧内核仍缺能力，提示重启 Clash Verge 即可。
     """
-    if core_can_tproxy() is True:
-        return {"ok": True, "error": "", "steps": []}
     steps: list[dict[str, Any]] = []
     fixed = ensure_core_capabilities()
-    missing = "/".join(fixed.get("missing") or [])
-    steps.append(
-        {
-            "name": "core-setcap",
-            "ok": bool(fixed.get("ok")),
-            "detail": (
-                f"已自动授予 {missing}（{fixed.get('path') or ''}）"
-                if fixed.get("changed")
-                else ("" if fixed.get("ok") else str(fixed.get("error") or ""))
-            ),
-        }
-    )
+    if fixed.get("changed") or not fixed.get("ok"):
+        missing = "/".join(fixed.get("missing") or [])
+        steps.append(
+            {
+                "name": "core-setcap",
+                "ok": bool(fixed.get("ok")),
+                "detail": (
+                    f"已自动授予 {missing}（{fixed.get('path') or ''}）"
+                    if fixed.get("changed")
+                    else ("" if fixed.get("ok") else str(fixed.get("error") or ""))
+                ),
+            }
+        )
     if not fixed.get("ok"):
         return {
             "ok": False,
             "error": f"自动授予内核能力失败：{fixed.get('error') or '未知错误'}",
             "steps": steps,
         }
-    # 文件能力已就绪，但若仍有内核在跑且权限不足（升级前启动的旧进程），
-    # 必须重启它才能让新能力生效
-    if core_can_tproxy() is False:
-        restarted = restart_core(config)
-        steps.append(
-            {
-                "name": "core-restart",
-                "ok": bool(restarted.get("ok")),
-                "detail": str(restarted.get("detail") or restarted.get("error") or ""),
-            }
-        )
-        if not restarted.get("ok"):
-            return {
-                "ok": False,
-                "error": f"内核已授权但重启失败：{restarted.get('error') or '未知错误'}",
-                "steps": steps,
-            }
     if core_can_tproxy() is False:
         return {
             "ok": False,
             "error": (
-                "Clash 内核权限不足（cap_net_admin / cap_net_bind_service），"
-                "自动授权未生效；请确认内核由 usbnicd 或本机 Clash Verge 托管后重试"
+                "已给 Clash 内核文件授权，但当前运行中的内核仍是旧权限；"
+                "请在 Clash Verge 里重启内核（或重启 Clash Verge）后再开启代理"
             ),
             "steps": steps,
         }
