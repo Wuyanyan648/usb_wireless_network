@@ -34,9 +34,11 @@ def cleanup(config: Config, disable_proxy: bool) -> dict[str, Any]:
     if disable_proxy:
         if mark:
             patch = clash_patch(config, {"tun": {"enable": False}, "tproxy-port": 0})
-            result["proxy_disabled"] = bool(patch["ok"])
-            result["proxy_error"] = str(patch.get("error") or "")
-            if patch["ok"]:
+            # 控制口不可达说明 Clash 没在运行，TUN 本就不存在，视为已关闭
+            disabled = bool(patch["ok"]) or int(patch.get("status") or 0) == 0
+            result["proxy_disabled"] = disabled
+            result["proxy_error"] = "" if disabled else str(patch.get("error") or "")
+            if disabled:
                 clear_proxy_mark(config)
         else:
             # 没有标记说明不是上位机开启的代理，只回收 TPROXY 端口

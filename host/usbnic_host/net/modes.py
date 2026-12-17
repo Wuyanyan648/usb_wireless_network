@@ -165,9 +165,16 @@ def _carrier(iface: str) -> bool:
     return read_text(Path("/sys/class/net") / iface / "carrier") == "1"
 
 
+def _is_wireless(iface: str) -> bool:
+    return bool(iface) and (Path("/sys/class/net") / iface / "phy80211").exists()
+
+
 def _ensure_uplink(config: Config) -> dict[str, Any]:
     iface = ""
     for name in config.uplink_candidates:
+        # uplink_candidates 也用于健康探测（可含无线网卡），但这里只找有线载波
+        if _is_wireless(name):
+            continue
         if _carrier(name):
             iface = name
             break
@@ -244,8 +251,8 @@ def apply_mode(
 ) -> dict[str, Any]:
     """应用网络模式。
 
-    proxy 为 None 时按模式默认值决定是否开启代理；目标模式默认不开代理
-    （或显式传 proxy=False）时，Clash 未运行导致关闭失败不视为模式失败。
+    proxy 为 None 时按模式默认值决定是否开启代理；为 False 时可显式保持关闭
+    （开机自动进入家庭网关时使用），此时 Clash 未运行也不视为失败。
 
     路由器模式任何一步失败都会逆序回退，并自动恢复到切换前的模式；回退过程
     用 `_fallback` 防止递归。
@@ -339,8 +346,8 @@ def apply_mode(
     proxy_enable = MODE_PROXY[mode] if proxy is None else proxy
     proxy_result = set_proxy(config, proxy_enable, mode)
     proxy_ok = bool(proxy_result.get("ok"))
-    if not proxy_enable:
-        # 模式默认不开代理（或显式要求关闭）；Clash 还没启动导致关闭失败不算模式失败
+    if proxy is False:
+        # 开机默认不开代理；Clash 还没启动导致关闭失败不算模式失败
         steps.append(
             _step(
                 "proxy",
@@ -362,18 +369,26 @@ def apply_mode(
     ok = all(
         step["ok"] or step["name"] in degradable for step in steps
     )
-    # 网关/热点失败时自动回退到切换前的模式：这些模式会开 TUN/TPROXY 接管本机
-    # 流量，一旦代理没起来就把网络卡死在半残断网状态。回退到 client 会 down 掉
-    # gateway/hotspot 并 _ensure_uplink，直接恢复默认上网。
-    if not ok and mode in ("gateway", "hotspot") and not _fallback and previous != mode:
+    # 网关/热点/有线上网失败时自动回退到切换前的模式：这些模式会开 TUN/TPROXY
+    # 接管本机流量或断开正在服务的下游连接，失败后不回退容易卡在半残断网状态。
+    # 回退到 client 会 down 掉 gateway/hotspot 并 _ensure_uplink，直接恢复默认上网。
+    if (
+        not ok
+        and mode in ("gateway", "hotspot", "wired")
+        and not _fallback
+        and previous != mode
+    ):
         failed = next(
             (step for step in steps if not step["ok"]), {"name": mode, "detail": ""}
         )
         # 回滚 autoconnect：否则 NM 重启后会自动再次切入这个失败的模式，反复断网
-        failed_conn = (
-            config.gateway_connection if mode == "gateway" else config.hotspot_connection
-        )
-        rollback = [_autoconnect(failed_conn, False)]
+        if mode == "gateway":
+            rollback = [_autoconnect(config.gateway_connection, False)]
+        elif mode == "hotspot":
+            rollback = [_autoconnect(config.hotspot_connection, False)]
+        else:
+            # wired profile 创建时 autoconnect 已固定为 no，且失败时可能尚未创建
+            rollback = []
         fallback_proxy = bool(proxy_mark(config))
         fallback = apply_mode(config, previous, proxy=fallback_proxy, _fallback=True)
         invalidate_nm_cache()

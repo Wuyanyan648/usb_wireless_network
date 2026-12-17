@@ -226,8 +226,12 @@ def create_app(monitor: Monitor, config: Config) -> FastAPI:
         # 代理是单独的手动选择，同步进上次模式记录，重启重放时不会被改回去
         if result["ok"]:
             saved = state.load(config.data_dir)
-            if saved:
-                state.save(config.data_dir, saved["mode"], body.enable, explicit=True)
+            mode_now = (
+                str(saved["mode"])
+                if saved
+                else str(monitor.snapshot().get("mode") or "client")
+            )
+            state.save(config.data_dir, mode_now, body.enable, explicit=True)
             # 总开关重新打开时，按已保存的设备策略恢复 TPROXY 接管
             if body.enable:
                 result["install"] = _install_tproxy_if_needed(config, monitor)

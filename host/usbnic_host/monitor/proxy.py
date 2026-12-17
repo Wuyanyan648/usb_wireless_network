@@ -230,12 +230,12 @@ def set_proxy(config: Config, enable: bool, mode: str) -> dict[str, Any]:
         # 先落"总开关关闭"的意图，再清理规则：否则清理阶段若某步失败，记录仍是
         # 开启，_auto_install 会每隔 30 秒把表重新装回来，与用户的关闭意图打架
         clear_proxy_mark(config)
-        saved = state.load(config.data_dir)
-        if saved:
-            state.save(config.data_dir, saved["mode"], False, explicit=True)
         # 关闭时两种接管方式都要清理，避免规则残留
         cleanup_tproxy(config, clear_port=True)
         result = clash_patch(config, {"tun": {"enable": False}})
+        if not result["ok"] and int(result.get("status") or 0) == 0:
+            # 控制口不可达说明 Clash 没在运行，没有 TUN 需要关，视为已关闭
+            result = {**result, "ok": True, "error": ""}
         _ensure_device_stats(config)
         return {"ok": result["ok"], "error": result["error"], "steps": [result]}
     # 内核没运行就自动拉起；已运行则直接复用

@@ -250,41 +250,159 @@ def test_apply_wired_mode_uses_usb_uplink(monkeypatch) -> None:
     assert proxy_calls == [(False, "wired")]
 
 
-def test_wired_mode_ignores_clash_off_when_proxy_default_off(monkeypatch) -> None:
-    """默认不开代理的模式，Clash 未运行导致关闭失败不应让模式切换报错。"""
-    from usbnic_host.net import modes
+def test_set_proxy_disable_ignores_unreachable_clash(monkeypatch) -> None:
+    """Clash 未运行（status=0）时关闭代理应视为成功，而不是报错。"""
+    from usbnic_host.monitor import proxy
 
-    config = Config(gateway_iface="enx-test")
-
-    def step(name: str, ok: bool = True, detail: str = "") -> dict:
-        return {"name": name, "ok": ok, "detail": detail}
-
-    monkeypatch.setattr(modes, "_active_connections", lambda: {"WuYanWIFI_5G"})
+    config = Config()
+    monkeypatch.setattr(proxy, "clear_proxy_mark", lambda cfg: None)
+    monkeypatch.setattr(proxy, "cleanup_tproxy", lambda *a, **k: None)
+    monkeypatch.setattr(proxy, "_ensure_device_stats", lambda cfg: None)
     monkeypatch.setattr(
-        modes, "_autoconnect", lambda name, en: step(f"{name}-autoconnect")
-    )
-    monkeypatch.setattr(modes, "_down", lambda name: step(name))
-    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
-    monkeypatch.setattr(modes, "_cleanup_stale_dnsmasq", lambda iface: None)
-    monkeypatch.setattr(
-        modes, "_ensure_wired_uplink", lambda cfg: step(cfg.wired_connection)
-    )
-    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
-    monkeypatch.setattr(
-        modes,
-        "set_proxy",
-        lambda cfg, enable, mode: {
+        proxy,
+        "clash_patch",
+        lambda cfg, payload: {
             "ok": False,
+            "status": 0,
             "error": "Clash 控制口不可用: 9097 未监听，也未找到 verge-mihomo.sock",
         },
     )
 
-    result = modes.apply_mode(config, "wired")
+    result = proxy.set_proxy(config, False, "wired")
 
     assert result["ok"] is True
-    proxy_step = next(s for s in result["steps"] if s["name"] == "proxy")
-    assert proxy_step["ok"] is True
-    assert "跳过关闭代理" in proxy_step["detail"]
+    assert result["error"] == ""
+
+
+def test_set_proxy_disable_reports_real_clash_error(monkeypatch) -> None:
+    from usbnic_host.monitor import proxy
+
+    config = Config()
+    monkeypatch.setattr(proxy, "clear_proxy_mark", lambda cfg: None)
+    monkeypatch.setattr(proxy, "cleanup_tproxy", lambda *a, **k: None)
+    monkeypatch.setattr(proxy, "_ensure_device_stats", lambda cfg: None)
+    monkeypatch.setattr(
+        proxy,
+        "clash_patch",
+        lambda cfg, payload: {"ok": False, "status": 500, "error": "HTTP 500"},
+    )
+
+    result = proxy.set_proxy(config, False, "wired")
+
+    assert result["ok"] is False
+    assert result["error"] == "HTTP 500"
+
+
+def test_cleanup_treats_unreachable_clash_as_disabled(monkeypatch) -> None:
+    from usbnic_host import cleanup
+
+    config = Config()
+    cleared: list[bool] = []
+    monkeypatch.setattr(cleanup, "proxy_mark", lambda cfg: "tun")
+    monkeypatch.setattr(cleanup, "cleanup_tproxy", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup.device_stats, "remove", lambda: None)
+    monkeypatch.setattr(cleanup, "tproxy_installed", lambda: False)
+    monkeypatch.setattr(
+        cleanup,
+        "clash_patch",
+        lambda cfg, payload: {
+            "ok": False,
+            "status": 0,
+            "error": "Clash 控制口不可用",
+        },
+    )
+    monkeypatch.setattr(cleanup, "clear_proxy_mark", lambda cfg: cleared.append(True))
+
+    result = cleanup.cleanup(config, True)
+
+    assert result["rules_clean"] is True
+    assert result["proxy_disabled"] is True
+    assert result["proxy_error"] == ""
+    assert cleared == [True]
+
+
+def test_ensure_uplink_skips_wireless_candidates(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(uplink_candidates=["wlp-test", "enp-test"])
+    up_calls: list[str] = []
+    monkeypatch.setattr(modes, "_is_wireless", lambda name: name == "wlp-test")
+    monkeypatch.setattr(modes, "_carrier", lambda name: True)
+    monkeypatch.setattr(
+        modes,
+        "_up",
+        lambda name: up_calls.append(name) or modes._step(name, True, "已启用"),
+    )
+
+    result = modes._ensure_uplink(config)
+
+    assert result["ok"] is True
+    assert up_calls == [config.uplink_connection]
+
+
+def test_ensure_uplink_uses_wifi_fallback_when_only_wireless(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(uplink_candidates=["wlp-test"])
+    up_calls: list[str] = []
+    monkeypatch.setattr(modes, "_is_wireless", lambda name: True)
+    monkeypatch.setattr(modes, "_carrier", lambda name: True)
+    monkeypatch.setattr(
+        modes,
+        "_up",
+        lambda name: up_calls.append(name) or modes._step(name, True, "已启用"),
+    )
+
+    result = modes._ensure_uplink(config)
+
+    assert result["ok"] is True
+    assert "WiFi 兜底" in result["detail"]
+    assert up_calls == []
+
+
+def test_wired_failure_falls_back_to_previous_mode(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(gateway_iface="enx-test")
+    proxy_modes: list[str] = []
+
+    def step(name: str, ok: bool = True, detail: str = "") -> dict:
+        return {"name": name, "ok": ok, "detail": detail}
+
+    # 切换前是 gateway 模式
+    monkeypatch.setattr(modes, "_active_connections", lambda: {"usbnic-gateway"})
+    monkeypatch.setattr(
+        modes, "_autoconnect", lambda name, en: step(f"{name}-autoconnect")
+    )
+    monkeypatch.setattr(modes, "_down", lambda name: step(name))
+    monkeypatch.setattr(modes, "_up", lambda name: step(name))
+    monkeypatch.setattr(modes, "_enable_forward", lambda cfg: step("ip_forward"))
+    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
+    monkeypatch.setattr(modes, "_cleanup_stale_dnsmasq", lambda iface: None)
+    monkeypatch.setattr(
+        modes,
+        "_ensure_wired_uplink",
+        lambda cfg: step(cfg.wired_connection, False, "enx-test 未连接（无载波）"),
+    )
+    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
+    monkeypatch.setattr(modes, "proxy_mark", lambda cfg: "")
+    monkeypatch.setattr(
+        modes,
+        "set_proxy",
+        lambda cfg, enable, mode: proxy_modes.append(mode)
+        or {"ok": True, "error": ""},
+    )
+
+    result = modes.apply_mode(config, "wired")
+
+    assert result["ok"] is False
+    assert result["fallback"] == "gateway"
+    assert "已回退到 gateway" in result["error"]
+    assert "gateway" in proxy_modes
+    # 回退到 gateway 会重新拉起 gateway 连接
+    assert any(
+        s["name"] == config.gateway_connection and s["ok"] for s in result["steps"]
+    )
 
 
 def test_client_mode_releases_wired_uplink(monkeypatch) -> None:

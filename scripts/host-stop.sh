@@ -55,6 +55,6 @@ fi
 
 if command -v nmcli >/dev/null 2>&1 &&
   nmcli -t -f DEVICE,CONNECTION device status 2>/dev/null |
-  grep -qE 'usbnic-(gateway|hotspot)'; then
-  printf '提示: 网关/热点连接保持现状；如需断开，重启后在页面切换到「默认客户端」。\n'
+  grep -qE 'usbnic-(gateway|hotspot|wired|router)'; then
+  printf '提示: 网关/热点/有线扩展连接保持现状；如需断开，重启后在页面切换到「默认客户端」。\n'
 fi

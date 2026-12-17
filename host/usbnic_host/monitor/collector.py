@@ -319,7 +319,8 @@ class Monitor:
         if health.get("internet_ok") is False:
             warnings.append("当前默认上行的公网探测失败")
         shared_gateway = any(
-            iface.get("connection") in ("usbnic-gateway", "usbnic-hotspot")
+            iface.get("connection")
+            in (self.config.gateway_connection, self.config.hotspot_connection)
             for iface in interfaces
         )
         if not leases:
