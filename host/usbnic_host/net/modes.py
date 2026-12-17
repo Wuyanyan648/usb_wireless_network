@@ -244,8 +244,8 @@ def apply_mode(
 ) -> dict[str, Any]:
     """应用网络模式。
 
-    proxy 为 None 时按模式默认值决定是否开启代理；为 False 时可显式保持关闭
-    （开机自动进入家庭网关时使用），此时 Clash 未运行也不视为失败。
+    proxy 为 None 时按模式默认值决定是否开启代理；目标模式默认不开代理
+    （或显式传 proxy=False）时，Clash 未运行导致关闭失败不视为模式失败。
 
     路由器模式任何一步失败都会逆序回退，并自动恢复到切换前的模式；回退过程
     用 `_fallback` 防止递归。
@@ -339,8 +339,8 @@ def apply_mode(
     proxy_enable = MODE_PROXY[mode] if proxy is None else proxy
     proxy_result = set_proxy(config, proxy_enable, mode)
     proxy_ok = bool(proxy_result.get("ok"))
-    if proxy is False:
-        # 开机默认不开代理；Clash 还没启动导致关闭失败不算模式失败
+    if not proxy_enable:
+        # 模式默认不开代理（或显式要求关闭）；Clash 还没启动导致关闭失败不算模式失败
         steps.append(
             _step(
                 "proxy",

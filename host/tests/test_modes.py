@@ -250,6 +250,43 @@ def test_apply_wired_mode_uses_usb_uplink(monkeypatch) -> None:
     assert proxy_calls == [(False, "wired")]
 
 
+def test_wired_mode_ignores_clash_off_when_proxy_default_off(monkeypatch) -> None:
+    """默认不开代理的模式，Clash 未运行导致关闭失败不应让模式切换报错。"""
+    from usbnic_host.net import modes
+
+    config = Config(gateway_iface="enx-test")
+
+    def step(name: str, ok: bool = True, detail: str = "") -> dict:
+        return {"name": name, "ok": ok, "detail": detail}
+
+    monkeypatch.setattr(modes, "_active_connections", lambda: {"WuYanWIFI_5G"})
+    monkeypatch.setattr(
+        modes, "_autoconnect", lambda name, en: step(f"{name}-autoconnect")
+    )
+    monkeypatch.setattr(modes, "_down", lambda name: step(name))
+    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
+    monkeypatch.setattr(modes, "_cleanup_stale_dnsmasq", lambda iface: None)
+    monkeypatch.setattr(
+        modes, "_ensure_wired_uplink", lambda cfg: step(cfg.wired_connection)
+    )
+    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
+    monkeypatch.setattr(
+        modes,
+        "set_proxy",
+        lambda cfg, enable, mode: {
+            "ok": False,
+            "error": "Clash 控制口不可用: 9097 未监听，也未找到 verge-mihomo.sock",
+        },
+    )
+
+    result = modes.apply_mode(config, "wired")
+
+    assert result["ok"] is True
+    proxy_step = next(s for s in result["steps"] if s["name"] == "proxy")
+    assert proxy_step["ok"] is True
+    assert "跳过关闭代理" in proxy_step["detail"]
+
+
 def test_client_mode_releases_wired_uplink(monkeypatch) -> None:
     from usbnic_host.net import modes
 
