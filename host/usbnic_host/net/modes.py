@@ -15,6 +15,10 @@ MODES: dict[str, dict[str, str]] = {
         "label": "默认客户端",
         "desc": "有线优先 / WiFi 兜底，不做 NAT",
     },
+    "wired": {
+        "label": "USB 有线上网",
+        "desc": "USB 网卡直连路由器上网；有线优先、WiFi 兜底，不做 NAT",
+    },
     "hotspot": {
         "label": "USB WiFi AP",
         "desc": "板载 WiFi 上网 + USB 开热点；本机与下游都经代理转发",
@@ -30,7 +34,13 @@ MODES: dict[str, dict[str, str]] = {
 }
 
 # 每种模式开始时是否自动开启透明代理
-MODE_PROXY = {"client": False, "hotspot": True, "gateway": True, "router": True}
+MODE_PROXY = {
+    "client": False,
+    "wired": False,
+    "hotspot": True,
+    "gateway": True,
+    "router": True,
+}
 
 
 def detect_mode(config: Config, interfaces: list[dict[str, Any]]) -> str:
@@ -45,6 +55,8 @@ def detect_mode(config: Config, interfaces: list[dict[str, Any]]) -> str:
         return "gateway"
     if config.hotspot_connection in connections:
         return "hotspot"
+    if config.wired_connection in connections:
+        return "wired"
     return "client"
 
 
@@ -58,6 +70,15 @@ def _active_connections() -> set[str]:
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
+def _connection_exists(name: str) -> bool:
+    rc, out, _err = run(
+        ["nmcli", "-t", "-f", "NAME", "connection", "show"], timeout=5.0
+    )
+    if rc != 0:
+        return False
+    return name in {line.strip() for line in out.splitlines() if line.strip()}
+
+
 def _mode_from_active(config: Config, active: set[str]) -> str:
     if (
         config.router_lan_connection in active
@@ -69,6 +90,8 @@ def _mode_from_active(config: Config, active: set[str]) -> str:
         return "gateway"
     if config.hotspot_connection in active:
         return "hotspot"
+    if config.wired_connection in active:
+        return "wired"
     return "client"
 
 
@@ -153,6 +176,45 @@ def _ensure_uplink(config: Config) -> dict[str, Any]:
     return _up(config.uplink_connection)
 
 
+def _ensure_wired_uplink(config: Config) -> dict[str, Any]:
+    """让 USB 网卡以 DHCP 客户端身份成为默认出口。
+
+    使用独立 profile，不改动系统自动生成的连接；never-default=no 允许接收
+    DHCP 网关，route-metric=50 保证优先于 WiFi（600）。
+    """
+    name = config.wired_connection
+    iface = config.wired_iface or config.gateway_iface
+    if not iface:
+        return _step(name, False, "未配置 USB 有线网卡")
+    if not _carrier(iface):
+        return _step(name, False, f"{iface} 未连接（无载波）")
+    if not _connection_exists(name):
+        rc, out, err = run(
+            [
+                "nmcli", "connection", "add", "type", "ethernet",
+                "ifname", iface, "con-name", name,
+            ],
+            timeout=20.0,
+        )
+        if rc != 0:
+            return _step(name, False, (err or out).strip())
+    rc, out, err = run(
+        [
+            "nmcli", "connection", "modify", name,
+            "connection.autoconnect", "no",
+            "connection.interface-name", iface,
+            "ipv4.method", "auto",
+            "ipv4.never-default", "no",
+            "ipv4.route-metric", "50",
+            "ipv6.method", "auto",
+        ],
+        timeout=15.0,
+    )
+    if rc != 0:
+        return _step(name, False, (err or out).strip())
+    return _up(name)
+
+
 def _autoconnect(name: str, enable: bool) -> dict[str, Any]:
     """同步 NM 自动连接，避免离开家后网关/热点被自动拉起。"""
     value = "yes" if enable else "no"
@@ -201,6 +263,7 @@ def apply_mode(
         steps.extend(teardown_router(config))
         steps.append(_down(config.gateway_connection))
         steps.append(_down(config.hotspot_connection))
+        steps.append(_down(config.wired_connection))
         steps.append(_ensure_uplink(config))
     elif mode == "hotspot":
         steps.append(_autoconnect(config.gateway_connection, False))
@@ -210,12 +273,14 @@ def apply_mode(
         steps.append(_down(config.router_lan_connection))
         steps.append(_down(config.gateway_connection))
         steps.append(_down(config.hotspot_connection))
+        steps.append(_down(config.wired_connection))
         _cleanup_stale_dnsmasq(config.hotspot_iface)
         steps.append(_up(config.hotspot_connection))
     elif mode == "router":
         steps.append(_autoconnect(config.gateway_connection, False))
         steps.append(_autoconnect(config.hotspot_connection, False))
         steps.append(_autoconnect(config.router_lan_connection, False))
+        steps.append(_down(config.wired_connection))
         router_result = apply_router(config)
         steps.extend(router_result["steps"])
         degraded = list(router_result.get("degraded") or [])
@@ -245,6 +310,14 @@ def apply_mode(
                 "degraded": degraded,
                 "proxy": {"ok": True, "steps": []},
             }
+    elif mode == "wired":
+        steps.append(_autoconnect(config.gateway_connection, False))
+        steps.append(_autoconnect(config.hotspot_connection, False))
+        steps.extend(teardown_router(config))
+        steps.append(_down(config.gateway_connection))
+        steps.append(_down(config.hotspot_connection))
+        _cleanup_stale_dnsmasq(config.gateway_iface)
+        steps.append(_ensure_wired_uplink(config))
     else:
         steps.append(_autoconnect(config.gateway_connection, True))
         steps.append(_autoconnect(config.hotspot_connection, False))
@@ -252,6 +325,7 @@ def apply_mode(
         steps.append(_down(config.router_5g_connection))
         steps.append(_down(config.router_lan_connection))
         steps.append(_down(config.hotspot_connection))
+        steps.append(_down(config.wired_connection))
         # 先 down 再清残留 dnsmasq：shared 连接漏杀的 dnsmasq 会占着 10.10.10.1:53，
         # 不清理直接 up 必然 "IP configuration could not be reserved"
         steps.append(_down(config.gateway_connection))

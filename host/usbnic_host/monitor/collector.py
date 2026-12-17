@@ -308,7 +308,10 @@ class Monitor:
                 f"备份默认路由: {backups}"
             )
         uplink_iface = uplink.get("interface") or {}
-        if uplink_iface.get("usb_id"):
+        if (
+            uplink_iface.get("usb_id")
+            and uplink_iface.get("connection") != self.config.wired_connection
+        ):
             warnings.append(
                 f"当前默认上行是 USB 网卡 {uplink_iface.get('name')}；家庭网关模式需要把它改为下游 shared 网关"
             )

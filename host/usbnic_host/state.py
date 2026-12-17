@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 STATE_NAME = "last_mode.json"
-VALID_MODES = ("client", "hotspot", "gateway")
+VALID_MODES = ("client", "wired", "hotspot", "gateway")
 
 
 def state_path(data_dir: Path) -> Path:

@@ -16,6 +16,7 @@ def test_detect_mode() -> None:
     assert detect_mode(config, [_iface("enx", "usbnic-gateway")]) == "gateway"
     assert detect_mode(config, [_iface("wlx", "usbnic-hotspot")]) == "hotspot"
     assert detect_mode(config, [_iface("enp49s0", "usbnic-uplink")]) == "client"
+    assert detect_mode(config, [_iface("enx", "usbnic-wired-uplink")]) == "wired"
     assert detect_mode(config, []) == "client"
     assert detect_mode(config, [_iface("enx", "usbnic-router-lan")]) == "router"
     assert detect_mode(config, [_iface("wlp", "usbnic-router-5g")]) == "router"
@@ -28,6 +29,13 @@ def test_mode_info_marks_active() -> None:
     active = [item for item in info["items"] if item["active"]]
     assert len(active) == 1
     assert active[0]["key"] == "hotspot"
+
+
+def test_mode_info_includes_wired_mode() -> None:
+    info = mode_info(Config(), [])
+    wired = next(item for item in info["items"] if item["key"] == "wired")
+    assert wired["proxy"] is False
+    assert wired["label"] == "USB 有线上网"
 
 
 def test_tproxy_ruleset_only_hijacks_lan_forwarding() -> None:
@@ -200,6 +208,133 @@ def test_hotspot_mode_enables_proxy() -> None:
     assert MODE_PROXY["gateway"] is True
     assert MODE_PROXY["router"] is True
     assert MODE_PROXY["client"] is False
+    assert MODE_PROXY["wired"] is False
+
+
+def test_apply_wired_mode_uses_usb_uplink(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(gateway_iface="enx-test")
+    downed: list[str] = []
+    proxy_calls: list[tuple[bool, str]] = []
+
+    def step(name: str, ok: bool = True, detail: str = "") -> dict:
+        return {"name": name, "ok": ok, "detail": detail}
+
+    monkeypatch.setattr(modes, "_active_connections", lambda: {"WuYanWIFI_5G"})
+    monkeypatch.setattr(
+        modes, "_autoconnect", lambda name, en: step(f"{name}-autoconnect")
+    )
+    monkeypatch.setattr(modes, "_down", lambda name: downed.append(name) or step(name))
+    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
+    monkeypatch.setattr(modes, "_cleanup_stale_dnsmasq", lambda iface: None)
+    monkeypatch.setattr(
+        modes,
+        "_ensure_wired_uplink",
+        lambda cfg: step(cfg.wired_connection, True, "已启用"),
+    )
+    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
+    monkeypatch.setattr(
+        modes,
+        "set_proxy",
+        lambda cfg, enable, mode: proxy_calls.append((enable, mode))
+        or {"ok": True, "error": ""},
+    )
+
+    result = modes.apply_mode(config, "wired")
+
+    assert result["ok"] is True
+    assert config.gateway_connection in downed
+    assert config.hotspot_connection in downed
+    assert any(s["name"] == config.wired_connection for s in result["steps"])
+    assert proxy_calls == [(False, "wired")]
+
+
+def test_client_mode_releases_wired_uplink(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config()
+    downed: list[str] = []
+
+    def step(name: str, ok: bool = True, detail: str = "") -> dict:
+        return {"name": name, "ok": ok, "detail": detail}
+
+    monkeypatch.setattr(modes, "_active_connections", lambda: {"usbnic-wired-uplink"})
+    monkeypatch.setattr(
+        modes, "_autoconnect", lambda name, en: step(f"{name}-autoconnect")
+    )
+    monkeypatch.setattr(modes, "_down", lambda name: downed.append(name) or step(name))
+    monkeypatch.setattr(modes, "teardown_router", lambda cfg: [])
+    monkeypatch.setattr(
+        modes, "_ensure_uplink", lambda cfg: step(cfg.uplink_connection)
+    )
+    monkeypatch.setattr(modes, "invalidate_nm_cache", lambda: None)
+    monkeypatch.setattr(
+        modes, "set_proxy", lambda cfg, enable, mode: {"ok": True, "error": ""}
+    )
+
+    result = modes.apply_mode(config, "client")
+
+    assert result["ok"] is True
+    assert config.wired_connection in downed
+
+
+def test_ensure_wired_uplink_creates_profile_with_default_route(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(wired_connection="usbnic-wired-uplink", wired_iface="enx-test")
+    calls: list[list[str]] = []
+    up_calls: list[str] = []
+
+    def fake_run(args, timeout=15.0):
+        calls.append(list(args))
+        return (0, "", "")
+
+    monkeypatch.setattr(modes, "_carrier", lambda iface: True)
+    monkeypatch.setattr(modes, "_connection_exists", lambda name: False)
+    monkeypatch.setattr(modes, "run", fake_run)
+    monkeypatch.setattr(
+        modes,
+        "_up",
+        lambda name: up_calls.append(name)
+        or modes._step(name, True, "已启用"),
+    )
+
+    result = modes._ensure_wired_uplink(config)
+
+    assert result["ok"] is True
+    assert result["name"] == config.wired_connection
+    add = calls[0]
+    assert add[:6] == ["nmcli", "connection", "add", "type", "ethernet", "ifname"]
+    assert "enx-test" in add and config.wired_connection in add
+    modify = calls[1]
+    assert modify[:4] == [
+        "nmcli",
+        "connection",
+        "modify",
+        config.wired_connection,
+    ]
+    assert modify[modify.index("ipv4.never-default") + 1] == "no"
+    assert modify[modify.index("ipv4.route-metric") + 1] == "50"
+    assert modify[modify.index("connection.autoconnect") + 1] == "no"
+    assert up_calls == [config.wired_connection]
+
+
+def test_ensure_wired_uplink_rejects_no_carrier(monkeypatch) -> None:
+    from usbnic_host.net import modes
+
+    config = Config(wired_iface="enx-test")
+    called: list[tuple] = []
+    monkeypatch.setattr(modes, "_carrier", lambda iface: False)
+    monkeypatch.setattr(
+        modes, "run", lambda *args, **kwargs: called.append(args) or (0, "", "")
+    )
+
+    result = modes._ensure_wired_uplink(config)
+
+    assert result["ok"] is False
+    assert "无载波" in result["detail"]
+    assert not called
 
 
 def test_detect_home_gateway_matches_wired_topology() -> None:

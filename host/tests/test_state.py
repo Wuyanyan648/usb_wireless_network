@@ -36,3 +36,10 @@ def test_missing_broken_or_invalid(tmp_path) -> None:
 def test_reject_unknown_mode(tmp_path) -> None:
     assert state.save(tmp_path, "bogus", False) is None
     assert not (tmp_path / state.STATE_NAME).exists()
+
+
+def test_wired_mode_persists(tmp_path) -> None:
+    saved = state.save(tmp_path, "wired", False)
+    assert saved and saved["mode"] == "wired"
+    got = state.load(tmp_path)
+    assert got is not None and got["mode"] == "wired"

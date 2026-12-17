@@ -38,8 +38,11 @@ class Config:
     device_aliases: dict[str, str] = field(default_factory=dict)
     # 默认在设备表里保留本机接口地址并标注"本机"；置 true 则从列表过滤掉
     hide_local_addresses: bool = False
-    # 三种网络模式使用的 NetworkManager 连接名与下游网关参数
+    # 网络模式使用的 NetworkManager 连接名与下游网关参数
     uplink_connection: str = "usbnic-uplink"
+    # USB 网卡直接上网模式：独立 profile，留空 iface 沿用 gateway_iface
+    wired_connection: str = "usbnic-wired-uplink"
+    wired_iface: str = ""
     gateway_connection: str = "usbnic-gateway"
     hotspot_connection: str = "usbnic-hotspot"
     gateway_iface: str = ""
@@ -157,6 +160,11 @@ class Config:
             },
             hide_local_addresses=bool(raw.get("hide_local_addresses", False)),
             uplink_connection=str(raw.get("uplink_connection", "usbnic-uplink")),
+            wired_connection=str(
+                raw.get("wired_connection", "usbnic-wired-uplink")
+                or "usbnic-wired-uplink"
+            ),
+            wired_iface=str(raw.get("wired_iface", "") or ""),
             gateway_connection=str(raw.get("gateway_connection", "usbnic-gateway")),
             hotspot_connection=str(raw.get("hotspot_connection", "usbnic-hotspot")),
             gateway_iface=str(raw.get("gateway_iface", "") or ""),
@@ -269,6 +277,8 @@ class Config:
             "public_targets": list(self.public_targets),
             "dns_target": self.dns_target,
             "uplink_connection": self.uplink_connection,
+            "wired_connection": self.wired_connection,
+            "wired_iface": self.wired_iface,
             "gateway_connection": self.gateway_connection,
             "hotspot_connection": self.hotspot_connection,
             "gateway_iface": self.gateway_iface,

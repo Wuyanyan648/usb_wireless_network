@@ -46,6 +46,8 @@ dns_target: www.baidu.com
 
 # 三种网络模式对应的 NetworkManager 连接
 uplink_connection: usbnic-uplink        # 有线上行（默认客户端模式优先使用）
+wired_connection: usbnic-wired-uplink   # USB 网卡直接上网（默认路由走 USB）
+wired_iface: ""                         # 留空沿用 gateway_iface
 gateway_connection: usbnic-gateway      # USB 网卡共享 10.10.10.1/24
 hotspot_connection: usbnic-hotspot      # USB 无线网卡开热点
 

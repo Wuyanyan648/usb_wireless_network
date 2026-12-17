@@ -3,7 +3,7 @@
 针对 `0bda:8156`（Realtek RTL8156B，2.5G USB 有线网卡，驱动 `r8152`）的完整命令行工具：
 设备识别、链路管理、硬件卸载调优、吞吐/稳定性测试、NetworkManager 配置、开机与热插拔持久化，以及用 Wi-Fi 网卡开热点。
 
-`host/` 还提供一个本机 Web 控制台：实时监控上行与设备，并在「默认客户端 / USB WiFi AP / 家庭网关」三种网络模式之间切换；透明代理支持 TPROXY，保留下游设备真实源 IP，便于按设备查看代理链路。
+`host/` 还提供一个本机 Web 控制台：实时监控上行与设备，并在「默认客户端 / USB 有线上网 / USB WiFi AP / 家庭网关 / 移动路由器」五种网络模式之间切换；透明代理支持 TPROXY，保留下游设备真实源 IP，便于按设备查看代理链路。
 
 > 注意：`0bda:8156` 是**有线**网卡，没有射频模块，本身不能开 Wi-Fi 热点。
 > 热点功能使用机器上的 Wi-Fi 网卡（例如同 USB 集线器上的 `0bda:c811`，属 RTL8811CU/8821CU 家族，驱动 `rtw88_8821cu`），8156 作为有线上行。
@@ -288,7 +288,7 @@ sudo systemctl restart usbnic-tune.service
 
 ## 上位机（Web 控制台）
 
-`host/` 是运行在本机的 FastAPI 控制台，默认监听 `http://127.0.0.1:8787`，用于查看上行健康、接口吞吐、在线设备，并在四种网络模式之间切换。
+`host/` 是运行在本机的 FastAPI 控制台，默认监听 `http://127.0.0.1:8787`，用于查看上行健康、接口吞吐、在线设备，并在五种网络模式之间切换。
 
 ```bash
 # 一键启动（非 root 会自动用 pkexec 提权）
@@ -381,19 +381,21 @@ scripts/install-host-boot.sh --uninstall  # 移除开机自启
 
 依赖：`python3-fastapi`、`python3-uvicorn`、`python3-psutil`、`python3-yaml`，以及 `NetworkManager`、`nftables`。
 
-### 三种网络模式
+### 网络模式
 
 面板上的「网络模式」卡片可直接切换，对应接口 `POST /api/mode`。
 
 | 模式 | 本机 | 下游设备 | 代理 |
 | --- | --- | --- | --- |
 | 默认客户端 | 有线优先、WiFi 兜底，不做 NAT | 无 | 默认关闭，可手动开启 TUN |
+| USB 有线上网 | USB 网卡直连路由器，`route-metric 50` 优先于 WiFi，不做 NAT | 无 | 默认关闭，可手动开启 TUN |
 | USB WiFi AP | 板载 WiFi / 有线上网 | USB 无线网卡热点 `192.168.50.0/24` | 本机 TUN + 下游 TPROXY |
 | 家庭网关 | 有线接光猫 | USB 有线网卡共享 `10.10.10.0/24` | 本机 TUN + 下游 TPROXY |
 
 模式底层操作以下 NetworkManager 连接：
 
 - `usbnic-uplink`：有线上行，默认客户端模式优先使用
+- `usbnic-wired-uplink`：USB 网卡直接上网（`ipv4.never-default=no`），切换出该模式时自动断开
 - `usbnic-hotspot`：USB 无线网卡热点
 - `usbnic-gateway`：USB 有线网卡共享网关
 
@@ -529,6 +531,8 @@ clash_api: http://127.0.0.1:9097
 clash_service_api: http://127.0.0.1:33211
 
 uplink_connection: usbnic-uplink
+wired_connection: usbnic-wired-uplink
+wired_iface: ""             # 留空沿用 gateway_iface
 gateway_connection: usbnic-gateway
 hotspot_connection: usbnic-hotspot
 

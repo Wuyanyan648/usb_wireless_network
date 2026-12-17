@@ -3,6 +3,7 @@
 #   scripts/host-start.sh                 # 只启动控制台
 #   scripts/host-start.sh gateway         # 启动并切到家庭网关
 #   scripts/host-start.sh hotspot         # 启动并切到 USB WiFi AP
+#   scripts/host-start.sh wired           # 启动并切到 USB 有线上网
 #   scripts/host-start.sh client          # 启动并切到默认客户端
 set -euo pipefail
 
@@ -28,9 +29,10 @@ fi
 
 usage() {
   cat <<EOF
-用法: $(basename "$0") [client|hotspot|gateway|router] [daemon 参数]
+用法: $(basename "$0") [client|wired|hotspot|gateway|router] [daemon 参数]
 
   client    只作为普通客户端上网，有线优先、WiFi 兜底
+  wired     USB 网卡直连路由器上网，有线优先、WiFi 兜底
   hotspot   USB 无线网卡开热点，本机与下游都走代理
   gateway   USB 有线网卡做家庭网关，本机与下游都走代理
   router    移动路由器：有线扩展口 + 5G/2.4G 双 AP
@@ -52,7 +54,7 @@ while (($#)); do
       MODE="${1#--mode=}"
       shift
       ;;
-    client | hotspot | gateway | router)
+    client | wired | hotspot | gateway | router)
       MODE="$1"
       shift
       ;;
@@ -67,7 +69,7 @@ while (($#)); do
   esac
 done
 
-if [[ -n $MODE && ! $MODE =~ ^(client|hotspot|gateway|router)$ ]]; then
+if [[ -n $MODE && ! $MODE =~ ^(client|wired|hotspot|gateway|router)$ ]]; then
   printf '未知模式: %s\n' "$MODE" >&2
   usage >&2
   exit 1
